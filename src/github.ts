@@ -220,11 +220,18 @@ export function exchangeUserCode(
   client: { clientId: string; clientSecret: string },
   code: string,
   redirectUri: string,
+  codeVerifier: string,
   nowMs: number,
 ): Promise<UserTokenGrant> {
   return oauthToken(
     ep,
-    { client_id: client.clientId, client_secret: client.clientSecret, code, redirect_uri: redirectUri },
+    {
+      client_id: client.clientId,
+      client_secret: client.clientSecret,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: codeVerifier,
+    },
     'signing in to GitHub',
     nowMs,
   );
