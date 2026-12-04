@@ -155,7 +155,11 @@ try {
   expiring, once for concurrent callers. When the sign-in can't be renewed it
   throws `SignInRequiredError`.
 - **`get(key)`** says who they signed in as. **`signOut(key)`** forgets the
-  token and revokes it on GitHub.
+  token, then revokes it on GitHub. It returns `{ signedOut, revoked, error }`:
+  when GitHub doesn't confirm the revocation, the token is still forgotten but
+  stays valid on GitHub until it expires, so tell the person. Tokens replaced by
+  a newer sign-in, or got by a renewal that lost a race, are revoked on a best
+  effort, and expire on their own after eight hours.
 - **The routes are `GET <basePath>/user/callback`** (GitHub's redirect) and
   **`POST <basePath>/user/confirm`** (the confirm page). A created app gets the
   callback registered. For a provided app, add it on the app's settings page and pass

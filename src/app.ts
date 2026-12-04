@@ -139,6 +139,14 @@ export interface SignedInUser extends GitHubUser {
   expiresAt?: number;
 }
 
+export interface SignOutResult {
+  /** Whether they were signed in. */
+  signedOut: boolean;
+  /** Whether GitHub confirmed the token is revoked. True when there was nothing to revoke. */
+  revoked: boolean;
+  error?: string;
+}
+
 export interface SignInUrlOptions {
   /**
    * Who the link is for, as the person should recognize it, e.g.
@@ -162,8 +170,13 @@ export interface GitHubAppUsers {
   token(userKey: string): Promise<string>;
   /** Who they signed in as, or null. */
   get(userKey: string): Promise<SignedInUser | null>;
-  /** Forgets their token and revokes it on GitHub. */
-  signOut(userKey: string): Promise<void>;
+  /**
+   * Forgets their token, then revokes it on GitHub. The token is forgotten
+   * either way. `revoked` is false when GitHub didn't confirm the revocation,
+   * and `error` says why: the token then stays valid on GitHub until it
+   * expires, so tell the person, or revoke it from GitHub's settings.
+   */
+  signOut(userKey: string): Promise<SignOutResult>;
 }
 
 export interface GitHubApp {
@@ -736,15 +749,22 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return user ? { login: user.login, id: user.id, expiresAt: user.expiresAt } : null;
   }
 
-  async function signOut(userKey: string): Promise<void> {
+  async function signOut(userKey: string): Promise<SignOutResult> {
     checkUserKey(userKey);
     const client = await oauthClient();
+    // Forget first: a sign-out holds even if GitHub can't be reached.
     const user = await serialize(async () => {
       const current = await loadUser(userKey);
       if (current) await secrets.delete(userStoreKey(userKey));
       return current;
     });
-    if (user) await revokeUserToken(ep, client, user.token).catch(() => undefined);
+    if (!user) return { signedOut: false, revoked: true };
+    try {
+      await revokeUserToken(ep, client, user.token);
+      return { signedOut: true, revoked: true };
+    } catch (err) {
+      return { signedOut: true, revoked: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   async function handle(req: Request): Promise<Response | null> {

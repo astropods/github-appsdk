@@ -7,7 +7,7 @@
  */
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open as openFile, readFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 
 /**
@@ -104,6 +104,19 @@ function open(key: Buffer, file: string, text: string): Map<string, string> {
   return new Map(Object.entries(JSON.parse(plain.toString('utf8')) as Record<string, string>));
 }
 
+/** Flushes a directory's entries, so a rename in it survives a crash. Not every platform can. */
+async function syncDir(dir: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof openFile>> | undefined;
+  try {
+    handle = await openFile(dir, 'r');
+    await handle.sync();
+  } catch {
+    // Windows can't open a directory to sync it; the rename is still atomic there.
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 export interface EncryptedFileStoreOptions {
   /** Where the store is kept. Put it on a persistent volume. */
   file: string;
@@ -150,9 +163,19 @@ export function encryptedFileStore(opts: EncryptedFileStoreOptions): SecretStore
   async function write(next: Map<string, string>): Promise<void> {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify(seal(key, next)), { mode: 0o600 });
+    // Flush the new file to disk before it replaces the old one, and the
+    // directory after, so a crash can't leave a truncated store: unlike plain
+    // JSON, a damaged ciphertext can't be repaired by hand.
+    const handle = await openFile(tmp, 'w', 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(seal(key, next)));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await chmod(tmp, 0o600);
     await rename(tmp, file);
+    await syncDir(path.dirname(file));
     values = next;
   }
 

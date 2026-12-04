@@ -9,6 +9,7 @@ export {
   type ProvidedCredentials,
   SignInRequiredError,
   type SignInUrlOptions,
+  type SignOutResult,
   type SignedInUser,
   createGitHubApp,
   missingPermissions,

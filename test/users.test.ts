@@ -266,10 +266,23 @@ describe('users.token', () => {
 
   test('signOut forgets and revokes', async () => {
     const s = await signedIn({ 'DELETE /applications/Iv1.abc/token': { status: 204, body: {} } });
-    await s.app.users.signOut('U123');
+    expect(await s.app.users.signOut('U123')).toEqual({ signedOut: true, revoked: true });
     expect(await s.app.users.get('U123')).toBeNull();
     const revoke = s.gh.calls.find((c) => c.method === 'DELETE') as Call;
     expect(revoke.body).toEqual({ access_token: 'ghu_one' });
+  });
+
+  test("signOut says so when GitHub doesn't confirm the revocation, and still forgets", async () => {
+    const s = await signedIn({ 'DELETE /applications/Iv1.abc/token': { status: 500, body: {} } });
+    const out = await s.app.users.signOut('U123');
+    expect(out).toMatchObject({ signedOut: true, revoked: false, error: expect.stringContaining('HTTP 500') });
+    expect(await s.app.users.get('U123')).toBeNull();
+  });
+
+  test('signOut with nobody signed in has nothing to revoke', async () => {
+    const { app, gh } = setup({});
+    expect(await app.users.signOut('U9')).toEqual({ signedOut: false, revoked: true });
+    expect(gh.calls).toEqual([]);
   });
 });
 
