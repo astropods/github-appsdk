@@ -83,9 +83,9 @@ describe('signInUrl', () => {
       'github-app': JSON.stringify({ app: { ...app0, clientId: undefined, clientSecret: undefined } }),
     });
     await expect(setup({}, { store: noClient }).app.users.signInUrl('U1')).rejects.toThrow(/client ID and secret/);
-    const provided = { appId: '1', privateKey: keys.privateKey };
+    const provided = { clientId: 'Iv1', privateKey: keys.privateKey };
     await expect(setup({}, { credentials: provided, store: memorySecretStore() }).app.users.signInUrl('U1')).rejects.toThrow(
-      /clientId and clientSecret/,
+      /clientSecret in credentials/,
     );
   });
 

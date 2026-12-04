@@ -43,22 +43,18 @@ const storeKey =
   process.env.GITHUB_APP_STORE_KEY?.trim() ||
   fatal('Set GITHUB_APP_STORE_KEY: generate one with `bun run keygen` and put it in .env.');
 
-const appId = process.env.GITHUB_APP_ID?.trim();
+const clientId = process.env.GITHUB_APP_CLIENT_ID?.trim();
 const privateKey = process.env.GITHUB_APP_PRIVATE_KEY;
-if (appId && !privateKey) fatal('GITHUB_APP_ID is set but GITHUB_APP_PRIVATE_KEY is not: set both, or neither.');
+if (Boolean(clientId) !== Boolean(privateKey)) {
+  fatal('Set both GITHUB_APP_CLIENT_ID and GITHUB_APP_PRIVATE_KEY to bring an app, or neither to create one.');
+}
 
 const app = createGitHubApp({
   owner,
   ownerType,
   credentials:
-    appId && privateKey
-      ? {
-          appId,
-          privateKey,
-          installationId: Number(process.env.GITHUB_APP_INSTALLATION_ID) || undefined,
-          clientId: process.env.GITHUB_APP_CLIENT_ID,
-          clientSecret: process.env.GITHUB_APP_CLIENT_SECRET,
-        }
+    clientId && privateKey
+      ? { clientId, privateKey, clientSecret: process.env.GITHUB_APP_CLIENT_SECRET }
       : undefined,
   manifest: {
     name: process.env.GITHUB_APP_NAME || `appsdk-starter-${owner}`,
