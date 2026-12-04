@@ -94,6 +94,12 @@ nothing is ever written to disk in the clear.
   `openssl rand -base64 32`. Keep it as a secret, apart from the file. **Lose the
   key and the file can't be read.** Delete it and set up again. One process
   should own the file.
+- **What the encryption doesn't cover.** The key must be random: the store
+  accepts any 32 bytes, so a key derived from a passphrase is only as strong as
+  the passphrase. The file isn't bound to one deployment or point in time, so
+  two deployments sharing a key can read each other's files, and an older copy
+  of a file put back in place is accepted. Give each deployment its own key,
+  and protect the volume against writes as well as reads.
 - For a database or a vault, implement `SecretStore` (`get`, `set`, `delete`).
   Your implementation is responsible for keeping values encrypted at rest.
 
@@ -208,9 +214,10 @@ try {
   checked with the app's own JWT.
 - **Secrets are encrypted at rest.** See [Secrets](#secrets). Anyone with both
   the store and its key can act as the app and as everyone who signed in.
-- **A sign-in can't be forged or replayed.** Its `state` is signed, names the
-  person's key, works once and expires after ten minutes. A setup state is not
-  accepted as a sign-in state.
+- **A sign-in can't be forged or replayed.** Its `state` is signed, works once
+  and expires after ten minutes. Whose sign-in it is stays in the store, out of
+  the URL, and PKCE ties GitHub's code to the link that started it. A setup
+  state is not accepted as a sign-in state.
 
 ## Things to know
 
