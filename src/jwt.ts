@@ -38,7 +38,7 @@ export function normalizePrivateKey(raw: string): string {
 
 const b64url = (value: string | Buffer) => Buffer.from(value).toString('base64url');
 
-/** Signs the RS256 JWT GitHub expects from an app: issued by its app ID. */
+/** Signs the RS256 JWT GitHub expects from an app, issued by its client ID (or app ID). */
 export function appJwt(
   /** The app's client ID (GitHub recommends it) or its app ID. */
   issuer: string,
