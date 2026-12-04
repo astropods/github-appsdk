@@ -36,6 +36,7 @@ export function memorySecretStore(initial: Record<string, string> = {}): SecretS
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
+const TAG_BYTES = 16;
 const FORMAT = 1;
 /** Binds the ciphertext to this format, so it can't be passed off as another. */
 const AAD = Buffer.from('@astropods/github-appsdk/secret-store/v1');
@@ -66,7 +67,7 @@ interface SealedFile {
 
 function seal(key: Buffer, values: Map<string, string>): SealedFile {
   const iv = randomBytes(IV_BYTES);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
   cipher.setAAD(AAD);
   const plain = Buffer.from(JSON.stringify(Object.fromEntries(values)), 'utf8');
   const data = Buffer.concat([cipher.update(plain), cipher.final()]);
@@ -89,11 +90,16 @@ function open(key: Buffer, file: string, text: string): Map<string, string> {
   if (sealed?.v !== FORMAT || !sealed.iv || !sealed.tag || typeof sealed.data !== 'string') {
     throw new Error(`${file} is not a github-appsdk secret store, or was written by a newer version`);
   }
+  const iv = Buffer.from(sealed.iv, 'base64');
+  const tag = Buffer.from(sealed.tag, 'base64');
   let plain: Buffer;
   try {
-    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64'));
+    // A full 16-byte tag and a 12-byte IV only. GCM would otherwise accept a
+    // tag cut to 4 bytes, making a forged file 2^96 times easier to pass.
+    if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) throw new Error('bad iv or tag length');
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
     decipher.setAAD(AAD);
-    decipher.setAuthTag(Buffer.from(sealed.tag, 'base64'));
+    decipher.setAuthTag(tag);
     plain = Buffer.concat([decipher.update(Buffer.from(sealed.data, 'base64')), decipher.final()]);
   } catch {
     throw new Error(
