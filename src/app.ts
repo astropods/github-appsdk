@@ -661,6 +661,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     k: string;
     label?: string;
     e: number;
+    /** The PKCE verifier, so only the link that started a sign-in can redeem its code. */
+    v: string;
     /** After GitHub sign-in: the grant waiting for confirmation, and the confirm page's token. */
     grant?: StoredUser;
     c?: string;
@@ -676,13 +678,19 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     const secret = await stateSecret();
     const state = signState(secret, now(), { p: 'user' }, SIGN_IN_TTL_MS);
     const claims = readState(secret, state, now()) as StatePayload;
+    // PKCE: GitHub hands out the code only against this challenge, and redeems
+    // it only with the verifier, which never leaves the store. A code that
+    // leaks, from a proxy log say, is useless with any other link.
+    const verifier = randomBytes(32).toString('base64url');
     await editSignIns((pending) => {
-      pending[claims.n] = { k: userKey, e: claims.e, ...(label ? { label } : {}) };
+      pending[claims.n] = { k: userKey, e: claims.e, v: verifier, ...(label ? { label } : {}) };
     });
     const url = new URL(`${webUrl}/login/oauth/authorize`);
     url.searchParams.set('client_id', client.clientId);
     url.searchParams.set('redirect_uri', `${root}${basePath}${USER_CALLBACK}`);
     url.searchParams.set('state', state);
+    url.searchParams.set('code_challenge', createHash('sha256').update(verifier).digest('base64url'));
+    url.searchParams.set('code_challenge_method', 'S256');
     // Ask which account, so a browser signed in as someone else doesn't pick for them.
     url.searchParams.set('prompt', 'select_account');
     return url.toString();
@@ -718,7 +726,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     let held: StoredUser;
     try {
       client = await oauthClient();
-      const grant = await exchangeUserCode(ep, client, code, `${base}${basePath}${USER_CALLBACK}`, now());
+      const grant = await exchangeUserCode(ep, client, code, `${base}${basePath}${USER_CALLBACK}`, entry.v, now());
       held = { ...grant, ...(await getAuthenticatedUser(ep, grant.token)) };
     } catch (err) {
       await editSignIns((pending) => {

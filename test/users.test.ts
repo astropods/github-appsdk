@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
 import { type GitHubAppOptions, SignInRequiredError, createGitHubApp, memorySecretStore } from '../src';
 import { signState } from '../src/state';
@@ -99,7 +100,9 @@ describe('signInUrl', () => {
 describe('the sign-in callback', () => {
   test('stores the token under the key once confirmed, reports who signed in, and skips authorize', async () => {
     const { app, gh, secrets, signedIn } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
-    const page = await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    const link = new URL(await app.users.signInUrl('U123'));
+    expect(link.searchParams.get('code_challenge_method')).toBe('S256');
+    const page = await app.handle(callback(link.searchParams.get('state') ?? ''));
     expect(page?.status).toBe(200);
     const fields = await confirmFields(page);
     // Nothing is linked until the person confirms.
@@ -115,12 +118,25 @@ describe('the sign-in callback', () => {
     expect(JSON.parse((await secrets.get('user:U123')) ?? '{}').refreshToken).toBe('ghr_ghu_one');
 
     const exchange = gh.calls.find((c) => c.path === '/login/oauth/access_token') as Call;
+    const verifier = String(exchange.body?.code_verifier ?? '');
     expect(exchange.body).toEqual({
       client_id: 'Iv1.abc',
       client_secret: 'cs',
       code: 'c0de',
       redirect_uri: `${PUBLIC}/github-app/user/callback`,
+      code_verifier: verifier,
     });
+    // PKCE: the verifier sent on redeem is the one behind the link's challenge,
+    // and it never appeared in the link.
+    expect(createHash('sha256').update(verifier).digest('base64url')).toBe(link.searchParams.get('code_challenge') ?? '');
+    expect(link.toString()).not.toContain(verifier);
+  });
+
+  test("each link has its own PKCE challenge, so a code can't be redeemed through another link", async () => {
+    const { app } = setup({});
+    const a = new URL(await app.users.signInUrl('U1'));
+    const b = new URL(await app.users.signInUrl('U2'));
+    expect(a.searchParams.get('code_challenge')).not.toBe(b.searchParams.get('code_challenge'));
   });
 
   test('a link works once', async () => {
