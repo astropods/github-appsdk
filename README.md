@@ -26,7 +26,7 @@ No runtime dependencies. Needs `fetch` and `node:crypto` (Node 20+ or Bun).
 ## Use
 
 ```ts
-import { createGitHubApp, fileStore } from '@astropods/github-appsdk';
+import { createGitHubApp, encryptedFileStore } from '@astropods/github-appsdk';
 
 const github = createGitHubApp({
   owner: 'my-org',
@@ -46,8 +46,9 @@ const github = createGitHubApp({
     permissions: { issues: 'write', members: 'read' },
   },
 
-  // Keep a created app, and the installation, across restarts.
-  store: fileStore('/data/github-app.json'),
+  // Keep a created app, the installation and sign-ins across restarts,
+  // encrypted with a key you keep as a secret.
+  store: encryptedFileStore({ file: '/data/github-app.secrets', key: process.env.GITHUB_APP_STORE_KEY ?? '' }),
 
   publicUrl: process.env.ASTRO_EXTERNAL_AGENT_URL ?? 'http://localhost:8080',
 
@@ -79,6 +80,22 @@ const token = await github.token();
 
 With `credentials` given, only the status and installed routes exist.
 
+### Secrets
+
+Everything the SDK keeps is secret: a created app's private key and client
+secret, and the tokens of people who signed in. It goes to a `SecretStore`, and
+nothing is ever written to disk in the clear.
+
+- `memorySecretStore()` is the default. It's gone on restart.
+- `encryptedFileStore({ file, key })` keeps one file encrypted with AES-256-GCM,
+  written atomically with mode `0600`. The key is 32 random bytes in base64 that
+  you provide, from `npx @astropods/github-appsdk keygen` or
+  `openssl rand -base64 32`. Keep it as a secret, apart from the file. **Lose the
+  key and the file can't be read.** Delete it and set up again. One process
+  should own the file.
+- For a database or a vault, implement `SecretStore` (`get`, `set`, `delete`).
+  Your implementation is responsible for keeping values encrypted at rest.
+
 ### Tokens
 
 - `token()` returns an installation token for `owner`, cached until five minutes
@@ -93,7 +110,69 @@ With `credentials` given, only the status and installed routes exist.
   message says where to go.
 
 `status()` reports where the app came from (`provided`, `created` or `none`),
-its slug, the install link, and whether it's `ready`.
+its slug, the install link, whether it's `ready`, and its `permissions`. It's
+`ready` only once GitHub confirms the installation. An installation GitHub no
+longer has is forgotten, and the status says to install the app again. If
+GitHub can't be reached, `ready` is false and `error` says why.
+
+### User sign-in
+
+With `userSignIn: true`, people can sign in to GitHub through the app, so it can
+act as them, for example to comment as the person who asked.
+
+```ts
+const github = createGitHubApp({ ...options, userSignIn: true });
+
+try {
+  await commentAs(await github.users.token(slackUserId));
+} catch (err) {
+  if (err instanceof SignInRequiredError) {
+    const link = await github.users.signInUrl(slackUserId, { label: `Slack user @${handle}` });
+    sendPrivately(slackUserId, link);
+  }
+}
+```
+
+- **Each person is kept under a key you pick**, such as their chat user ID.
+- **`signInUrl(key, { label })` is a link that works once, for ten minutes.**
+  Send it only to that person, privately. GitHub asks which account to use.
+  Neither the key nor the label is in the link: both are kept in the store
+  under the link's nonce, and taken out when it's used, so a link works once
+  across restarts too.
+- **Nothing is linked until the person confirms.** After GitHub sign-in, a page
+  asks them to link GitHub `@login` to the link's `label`, with a Confirm and a
+  Cancel button. That covers the forwarded link: if Mallory sends Alice her
+  link, Alice sees it would link her GitHub account to "Slack user @mallory"
+  and can cancel. Cancel revokes the token. Give every link a `label` the
+  person will recognize. Without one, the page can only say "the account that
+  asked for this link".
+- **Whoever confirms decides which GitHub account `key` acts as.** A label and
+  the confirm step make a forwarded link visible to the person who opens it,
+  but they can't stop someone who confirms anyway. Send links privately.
+- **`token(key)` returns their token.** It's renewed when it's close to
+  expiring, once for concurrent callers. When the sign-in can't be renewed it
+  throws `SignInRequiredError`.
+- **`get(key)`** says who they signed in as. **`signOut(key)`** forgets the
+  token, then revokes it on GitHub. It returns `{ signedOut, revoked, error }`:
+  when GitHub doesn't confirm the revocation, the token is still forgotten but
+  stays valid on GitHub until it expires, so tell the person. Tokens replaced by
+  a newer sign-in, or got by a renewal that lost a race, are revoked on a best
+  effort, and expire on their own after eight hours.
+- **The routes are `GET <basePath>/user/callback`** (GitHub's redirect) and
+  **`POST <basePath>/user/confirm`** (the confirm page). A created app gets the
+  callback registered. For a provided app, add it on the app's settings page and pass
+  `clientId` and `clientSecret` in `credentials`. `authorize` doesn't apply to
+  either, since people who sign in aren't setup admins. The signed, single-use
+  state is the check on the callback. The confirm needs the same origin and a
+  one-time token from the confirm page.
+- `onUserSignIn(key, user)` runs after a sign-in, for example to confirm it in
+  chat. The sign-in is already saved, so an error it throws is ignored: handle
+  and report your own.
+- **Renewal never undoes a sign-out or a newer sign-in.** If someone signs out
+  or signs in again while their token is being renewed, that wins, and the
+  token the renewal got is revoked.
+- **Writes are serialized within a process.** Several processes sharing one
+  store need a `SecretStore` that does its own locking.
 
 ## Security
 
@@ -109,9 +188,11 @@ its slug, the install link, and whether it's `ready`.
   so a click doesn't leave an orphaned app on GitHub.
 - **Only this app's installation on `owner` is kept.** The installed redirect is
   checked with the app's own JWT.
-- **The store holds the private key.** `fileStore` writes `0600` atomically.
-  Anyone who can read it can act as the app. Put it on a volume no other
-  component mounts.
+- **Secrets are encrypted at rest.** See [Secrets](#secrets). Anyone with both
+  the store and its key can act as the app and as everyone who signed in.
+- **A sign-in can't be forged or replayed.** Its `state` is signed, names the
+  person's key, works once and expires after ten minutes. A setup state is not
+  accepted as a sign-in state.
 
 ## Things to know
 
@@ -122,6 +203,13 @@ its slug, the install link, and whether it's `ready`.
 - **Some data is visible only to an app installed on the org.** For example,
   SAML identities are readable with `members: read` when SAML is configured on
   the organization, not the enterprise.
+
+## Example
+
+[`examples/starter`](examples/starter) is a small local server that walks the whole
+flow: create and install the app, call GitHub with installation tokens, sign in
+as yourself, and call GitHub as you. Secrets go to an
+`encryptedFileStore`. Start there to see the SDK end to end.
 
 ## Develop
 

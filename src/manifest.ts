@@ -27,6 +27,8 @@ export interface ManifestUrls {
   redirectUrl: string;
   /** Where GitHub sends the browser after the app is installed. */
   setupUrl: string;
+  /** Where GitHub sends a person back after they sign in. Set only when user sign-in is on. */
+  callbackUrl?: string;
 }
 
 export function buildManifest(opts: ManifestOptions, urls: ManifestUrls): Record<string, unknown> {
@@ -44,9 +46,10 @@ export function buildManifest(opts: ManifestOptions, urls: ManifestUrls): Record
     public: opts.public ?? false,
     default_permissions: { metadata: 'read', ...opts.permissions },
     default_events: events,
-    ...(events.length > 0
-      ? { hook_attributes: { url: opts.webhookUrl, active: true } }
-      : { hook_attributes: { url: urls.homeUrl, active: false } }),
+    ...(urls.callbackUrl ? { callback_urls: [urls.callbackUrl], request_oauth_on_install: false } : {}),
+    // No events, no webhook at all. GitHub checks a webhook URL even when the
+    // webhook is off, and refuses one it can't reach, such as localhost.
+    ...(events.length > 0 ? { hook_attributes: { url: opts.webhookUrl, active: true } } : {}),
   };
 }
 

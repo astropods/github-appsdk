@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { type GitHubAppOptions, NotReadyError, createGitHubApp, memoryStore } from '../src';
+import { type GitHubAppOptions, NotReadyError, createGitHubApp, memorySecretStore } from '../src';
+import { type StoredState, stateStore } from '../src/store';
 import { signState } from '../src/state';
 import { fakeGitHub, keys, tokenReply } from './helpers';
 
@@ -15,18 +16,21 @@ function setup(
 ) {
   const gh = fakeGitHub(routes);
   let now = T0;
-  const store = over.store ?? memoryStore();
+  const secrets = over.store ?? memorySecretStore();
   const app = createGitHubApp({
     owner: 'astropods',
     publicUrl: PUBLIC,
     authorize: () => true,
     fetch: gh.impl,
     now: () => now,
-    store,
     ...over,
+    store: secrets,
   });
-  return { app, gh, store, tick: (ms: number) => (now += ms) };
+  return { app, gh, secrets, store: stateStore(secrets), tick: (ms: number) => (now += ms) };
 }
+
+/** A secret store already holding this app state. */
+const withState = (state: StoredState) => memorySecretStore({ 'github-app': JSON.stringify(state) });
 
 const provided = { appId: '42', privateKey: keys.privateKey };
 const req = (path: string, init: RequestInit = {}) => new Request(`${PUBLIC}${path}`, init);
@@ -115,7 +119,7 @@ describe('tokens from a provided app', () => {
   test('forgets a remembered installation GitHub no longer has, so the next call looks again', async () => {
     const { app, store } = setup(
       { 'POST /app/installations/9/access_tokens': { status: 404, body: { message: 'Not Found' } } },
-      { credentials: provided, store: memoryStore({ installationId: 9 }) },
+      { credentials: provided, store: withState({ installationId: 9 }) },
     );
 
     await expect(app.token()).rejects.toThrow('HTTP 404');
@@ -159,11 +163,77 @@ describe('status', () => {
       {
         'GET /app': { body: { id: 42, slug: 'foreman-bot' } },
         'GET /orgs/astropods/installation': { body: { id: 9 } },
+        'GET /app/installations/9': { body: { id: 9, account: { login: 'astropods' } } },
       },
       { credentials: provided },
     );
 
-    expect(await app.status()).toMatchObject({ source: 'provided', ready: true, installationId: 9 });
+    const s = await app.status();
+    expect(s).toMatchObject({ source: 'provided', ready: true, installationId: 9 });
+    expect(s.error).toBeUndefined();
+  });
+
+  test('an uninstalled app is not ready, and its remembered installation is forgotten', async () => {
+    const { app, store } = setup(
+      {
+        'GET /app': { body: { id: 42, slug: 'foreman-bot' } },
+        'GET /app/installations/9': { status: 404, body: { message: 'Not Found' } },
+      },
+      { credentials: provided, store: withState({ installationId: 9 }) },
+    );
+
+    const s = await app.status();
+    expect(s.ready).toBe(false);
+    expect(s.installationId).toBeUndefined();
+    expect(s.error).toContain('no longer installed');
+    expect((await store.load()).installationId).toBeUndefined();
+  });
+
+  test('is not ready when GitHub cannot confirm the installation', async () => {
+    const { app, store } = setup(
+      {
+        'GET /app': { body: { id: 42, slug: 'foreman-bot' } },
+        'GET /app/installations/9': { status: 503, body: { message: 'unavailable' } },
+      },
+      { credentials: provided, store: withState({ installationId: 9 }) },
+    );
+
+    const s = await app.status();
+    expect(s).toMatchObject({ ready: false, error: expect.stringContaining('HTTP 503') });
+    // An outage is not an uninstall: the installation is kept.
+    expect((await store.load()).installationId).toBe(9);
+  });
+
+  test("reports the installation's permissions, and what the manifest asks for that it lacks", async () => {
+    const { app } = setup(
+      {
+        'GET /app': {
+          body: { id: 42, slug: 'foreman-bot', permissions: { issues: 'write', members: 'read', metadata: 'read' } },
+        },
+        'GET /orgs/astropods/installation': { body: { id: 9 } },
+        // The owner has not accepted the app's newer Issues write yet.
+        'GET /app/installations/9': {
+          body: { id: 9, account: { login: 'astropods' }, permissions: { issues: 'read', metadata: 'read' } },
+        },
+      },
+      { credentials: provided, manifest },
+    );
+
+    const s = await app.status();
+    expect(s.error).toBeUndefined();
+    expect(s.permissions).toEqual({
+      granted: { issues: 'read', metadata: 'read' },
+      requested: { issues: 'write', members: 'read', metadata: 'read' },
+      missing: { issues: 'write', members: 'read' },
+    });
+  });
+
+  test('missingPermissions ranks admin over write over read', async () => {
+    const { missingPermissions } = await import('../src');
+    expect(missingPermissions({ a: 'read', b: 'write', c: 'write' }, { a: 'write', b: 'admin', c: 'read' })).toEqual({
+      c: 'write',
+    });
+    expect(missingPermissions({ a: 'read' }, {})).toEqual({ a: 'read' });
   });
 
   test('reports why it could not read GitHub, without throwing', async () => {
@@ -229,6 +299,15 @@ describe('the setup flow', () => {
     expect((await app.handle(sameOrigin))?.status).toBe(200);
   });
 
+  test("the setup page's referrer policy lets a browser send its real Origin on the create POST", async () => {
+    // Under no-referrer a browser sends `Origin: null`, which the check refuses.
+    const { app } = setup({}, { manifest });
+    const res = await app.handle(req('/github-app'));
+    expect(res?.headers.get('referrer-policy')).toBe('same-origin');
+    const nullOrigin = req('/github-app/create', { method: 'POST', headers: { origin: 'null' } });
+    expect((await app.handle(nullOrigin))?.status).toBe(403);
+  });
+
   test('stores the created app, then sends the browser to install it', async () => {
     const { app, store } = setup({ 'POST /app-manifests/abc/conversions': conversion }, { manifest });
     const formBody = await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text();
@@ -256,7 +335,7 @@ describe('the setup flow', () => {
   });
 
   test('will not create a second app over the first', async () => {
-    const { app } = setup({}, { manifest, store: memoryStore({ app: { appId: '1', slug: 's', privateKey: keys.privateKey } }) });
+    const { app } = setup({}, { manifest, store: withState({ app: { appId: '1', slug: 's', privateKey: keys.privateKey } }) });
 
     expect((await app.handle(req('/github-app/create', { method: 'POST' })))?.status).toBe(409);
   });
@@ -274,7 +353,7 @@ describe('the setup flow', () => {
         'GET /app/installations/11': { body: { id: 11, account: { login: 'Astropods' } } },
         'POST /app/installations/11/access_tokens': tokenReply('ghs_new', T0 + HOUR),
       },
-      { manifest, store: memoryStore({ app: { appId: '1', slug: 's', privateKey: keys.privateKey } }) },
+      { manifest, store: withState({ app: { appId: '1', slug: 's', privateKey: keys.privateKey } }) },
     );
 
     const res = await app.handle(req('/github-app/installed?installation_id=11&setup_action=install'));
@@ -288,7 +367,7 @@ describe('the setup flow', () => {
   test('refuses an installation on another account', async () => {
     const { app, store } = setup(
       { 'GET /app/installations/11': { body: { id: 11, account: { login: 'someone-else' } } } },
-      { manifest, store: memoryStore({ app: { appId: '1', slug: 's', privateKey: keys.privateKey } }) },
+      { manifest, store: withState({ app: { appId: '1', slug: 's', privateKey: keys.privateKey } }) },
     );
 
     const res = await app.handle(req('/github-app/installed?installation_id=11'));

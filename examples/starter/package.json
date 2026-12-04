@@ -1,0 +1,10 @@
+{
+  "name": "github-appsdk-example-starter",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run index.ts",
+    "dev": "bun --watch run index.ts",
+    "keygen": "bun ../../src/cli.ts keygen"
+  }
+}
