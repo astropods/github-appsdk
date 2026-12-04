@@ -527,3 +527,20 @@ describe('page headers', () => {
     expect(csp).toContain(`'sha256-${createHash('sha256').update(script).digest('base64')}'`);
   });
 });
+
+describe('GET /app', () => {
+  const routes = {
+    'GET /app': { body: { id: 42, slug: 'foreman-bot', permissions: { issues: 'write', metadata: 'read' } } },
+    'GET /orgs/astropods/installation': { body: { id: 9, account: { login: 'astropods' } } },
+    'GET /app/installations/9': { body: { id: 9, account: { login: 'astropods' }, permissions: { issues: 'write', metadata: 'read' } } },
+  };
+  const appCalls = (calls: { method: string; path: string }[]) => calls.filter((c) => c.method === 'GET' && c.path === '/app').length;
+
+  test('status() reads it once, fresh, for the ID, slug and requested permissions', async () => {
+    const { app, gh } = setup(routes, { credentials: provided, manifest });
+    const s = await app.status();
+    expect(s).toMatchObject({ appId: '42', slug: 'foreman-bot', ready: true });
+    expect(s.permissions?.requested).toEqual({ issues: 'write', metadata: 'read' });
+    expect(appCalls(gh.calls)).toBe(1);
+  });
+});
