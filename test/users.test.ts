@@ -570,3 +570,24 @@ describe('pending sign-in links', () => {
     expect((await post(`n=${'a'.repeat(16)}&c=${'b'.repeat(32)}&x=${'y'.repeat(2000)}`))?.status).toBe(400);
   });
 });
+
+describe('a doubled sign-in callback', () => {
+  test('the second request is turned away, and the first still finishes', async () => {
+    let exchanges = 0;
+    const { app } = setup({
+      'POST /login/oauth/access_token': () => {
+        exchanges++;
+        // GitHub redeems a code once.
+        return exchanges === 1 ? grant('ghu_one') : { body: { error: 'bad_verification_code' } };
+      },
+    });
+    const state = stateOf(await app.users.signInUrl('U123'));
+    const [a, b] = await Promise.all([app.handle(callback(state)), app.handle(callback(state))]);
+    const pages = [a, b].filter((r) => r?.status === 200);
+    expect(pages).toHaveLength(1);
+    expect(exchanges).toBe(1);
+    const res = await app.handle(confirm(await confirmFields(pages[0] ?? null)));
+    expect(res?.status).toBe(200);
+    expect(await app.users.token('U123')).toBe('ghu_one');
+  });
+});
