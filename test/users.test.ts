@@ -516,3 +516,57 @@ describe('labels', () => {
     expect(html).toContain('Slack user @ ecila');
   });
 });
+
+describe('pending sign-in links', () => {
+  test('a new link for the same person replaces the old one', async () => {
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const old = await app.users.signInUrl('U123');
+    const fresh = await app.users.signInUrl('U123');
+    expect((await app.handle(callback(stateOf(old))))?.status).toBe(400);
+    expect((await completeSignIn(app, fresh))?.status).toBe(200);
+  });
+
+  test('signing out stops unused links working', async () => {
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const link = await app.users.signInUrl('U123');
+    await app.users.signOut('U123');
+    expect((await app.handle(callback(stateOf(link))))?.status).toBe(400);
+  });
+
+  test('an unconfirmed sign-in that expires is revoked, not left live', async () => {
+    const revoked: unknown[] = [];
+    const { app, tick } = setup({
+      'POST /login/oauth/access_token': grant('ghu_unconfirmed'),
+      'DELETE /applications/Iv1.abc/token': (c) => {
+        revoked.push(c.body?.access_token);
+        return { status: 204, body: {} };
+      },
+    });
+    await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    tick(11 * 60 * 1000);
+    await app.users.signInUrl('U999');
+    await Bun.sleep(5);
+    expect(revoked).toEqual(['ghu_unconfirmed']);
+  });
+
+  test('caps how many links can wait at once', async () => {
+    const { app } = setup({});
+    for (let i = 0; i < 500; i++) await app.users.signInUrl(`U${i}`);
+    await expect(app.users.signInUrl('U-one-more')).rejects.toThrow(/too many sign-in links/);
+  });
+
+  test('a confirm with the wrong shape is refused before it reaches the store', async () => {
+    const { app } = setup({});
+    const post = (body: string, type = 'application/x-www-form-urlencoded') =>
+      app.handle(
+        new Request(`${PUBLIC}/github-app/user/confirm`, {
+          method: 'POST',
+          headers: { origin: PUBLIC, 'content-type': type },
+          body,
+        }),
+      );
+    expect((await post('n=short&c=short'))?.status).toBe(400);
+    expect((await post(`n=${'a'.repeat(16)}&c=${'b'.repeat(32)}`, 'text/plain'))?.status).toBe(400);
+    expect((await post(`n=${'a'.repeat(16)}&c=${'b'.repeat(32)}&x=${'y'.repeat(2000)}`))?.status).toBe(400);
+  });
+});

@@ -275,6 +275,11 @@ function cookieValue(req: Request, name: string): string | undefined {
   return undefined;
 }
 
+/** Sign-in links waiting to be used, across everyone. Each costs a little on every store write. */
+const MAX_PENDING_SIGN_INS = 500;
+/** The confirm page's form is three short fields. */
+const MAX_CONFIRM_BYTES = 1024;
+
 /** Where unused sign-in links are kept in the secret store. */
 const SIGN_INS_KEY = 'sign-ins';
 
@@ -494,12 +499,20 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
    * store under `key`. Expired entries are dropped on every edit, and `fn`
    * runs under the store lock, so a read and its write can't interleave.
    */
-  function editPending<E extends { e: number }, T>(key: string, fn: (pending: Record<string, E>) => T): Promise<T> {
+  function editPending<E extends { e: number }, T>(
+    key: string,
+    fn: (pending: Record<string, E>) => T,
+    onExpired?: (entry: E) => void,
+  ): Promise<T> {
     return serialize(async () => {
       const raw = await secrets.get(key);
       const pending = (raw ? JSON.parse(raw) : {}) as Record<string, E>;
       const before = JSON.stringify(pending);
-      for (const [n, { e }] of Object.entries(pending)) if (e < now()) delete pending[n];
+      for (const [n, entry] of Object.entries(pending)) {
+        if (entry.e >= now()) continue;
+        delete pending[n];
+        onExpired?.(entry);
+      }
       const out = fn(pending);
       const after = JSON.stringify(pending);
       if (after !== before) {
@@ -668,7 +681,35 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     c?: string;
   }
   type PendingSignIns = Record<string, PendingSignIn>;
-  const editSignIns = <T>(fn: (pending: PendingSignIns) => T) => editPending(SIGN_INS_KEY, fn);
+
+  /**
+   * Edits the pending sign-ins. A grant that leaves the record without being
+   * confirmed, because it expired or was replaced, is revoked, so no token
+   * stays live on GitHub that nothing holds. `fn` returns the entries it
+   * removed this way in `dropped`.
+   */
+  async function editSignIns<T>(fn: (pending: PendingSignIns, dropped: PendingSignIn[]) => T): Promise<T> {
+    const dropped: PendingSignIn[] = [];
+    const out = await editPending<PendingSignIn, T>(SIGN_INS_KEY, (pending) => fn(pending, dropped), (e) => dropped.push(e));
+    const grants = dropped.flatMap((e) => (e.grant ? [e.grant] : []));
+    if (grants.length > 0) void revokeQuietly(grants);
+    return out;
+  }
+
+  async function revokeQuietly(grants: StoredUser[]): Promise<void> {
+    const client = await oauthClient().catch(() => null);
+    if (!client) return;
+    for (const grant of grants) await revokeUserToken(ep, client, grant.token).catch(() => undefined);
+  }
+
+  /** Takes every pending link for `userKey` out of the record. */
+  function dropLinksFor(userKey: string, pending: PendingSignIns, dropped: PendingSignIn[]): void {
+    for (const [n, entry] of Object.entries(pending)) {
+      if (entry.k !== userKey) continue;
+      delete pending[n];
+      dropped.push(entry);
+    }
+  }
 
   async function signInUrl(userKey: string, options: SignInUrlOptions = {}): Promise<string> {
     checkUserKey(userKey);
@@ -682,7 +723,13 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     // it only with the verifier, which never leaves the store. A code that
     // leaks, from a proxy log say, is useless with any other link.
     const verifier = randomBytes(32).toString('base64url');
-    await editSignIns((pending) => {
+    await editSignIns((pending, dropped) => {
+      // One link per person: a new one replaces any they had, so an old link
+      // pasted somewhere by mistake stops working.
+      dropLinksFor(userKey, pending, dropped);
+      if (Object.keys(pending).length >= MAX_PENDING_SIGN_INS) {
+        throw new Error('too many sign-in links are waiting to be used: try again in a few minutes');
+      }
       pending[claims.n] = { k: userKey, e: claims.e, v: verifier, ...(label ? { label } : {}) };
     });
     const url = new URL(`${webUrl}/login/oauth/authorize`);
@@ -758,14 +805,17 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   /** The confirm page's answer: link the GitHub account, or don't. */
   async function userConfirm(req: Request): Promise<Response> {
     if (!sameOrigin(req)) return signInFail('Confirm the sign-in from its own page.', 403);
-    let form: FormData;
-    try {
-      form = await req.formData();
-    } catch {
-      return signInFail('This confirmation is not valid. Ask for a new link.');
-    }
-    const nonce = String(form.get('n') ?? '');
-    const token = String(form.get('c') ?? '');
+    // Checked before anything waits on the store: the confirm page posts a
+    // small urlencoded form, and its fields have fixed shapes.
+    const invalid = () => signInFail('This confirmation is not valid. Ask for a new link.');
+    if (!(req.headers.get('content-type') ?? '').startsWith('application/x-www-form-urlencoded')) return invalid();
+    if (Number(req.headers.get('content-length') ?? 0) > MAX_CONFIRM_BYTES) return invalid();
+    const body = await req.text();
+    if (body.length > MAX_CONFIRM_BYTES) return invalid();
+    const form = new URLSearchParams(body);
+    const nonce = form.get('n') ?? '';
+    const token = form.get('c') ?? '';
+    if (!/^[A-Za-z0-9_-]{16}$/.test(nonce) || !/^[A-Za-z0-9_-]{32}$/.test(token)) return invalid();
     const confirmed = form.get('decision') === 'link';
     const entry = await editSignIns((pending) => {
       const found = pending[nonce];
@@ -865,6 +915,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   async function signOut(userKey: string): Promise<SignOutResult> {
     checkUserKey(userKey);
     const client = await oauthClient();
+    // Links not used yet stop working too, so none can sign them back in.
+    await editSignIns((pending, dropped) => dropLinksFor(userKey, pending, dropped));
     // Forget first: a sign-out holds even if GitHub can't be reached.
     const user = await serialize(async () => {
       const current = await loadUser(userKey);
