@@ -114,8 +114,9 @@ nothing is ever written to disk in the clear.
 - The installation is taken from the store, or looked up on `owner` (as an
   organization, then a user) and remembered. An app installs once per account,
   so the lookup always finds the right one.
-- The app's JWT is signed with its client ID, as GitHub recommends. Its app ID
-  and slug come from one `GET /app`.
+- The app's JWT is signed with its client ID, as GitHub recommends. A provided
+  app's ID and slug come from `GET /app`, which `status()` reads each time
+  along with the permissions the app asks for.
 - A remembered installation GitHub no longer has is forgotten, so the next call
   looks again.
 - Before the app exists or is installed, `token()` throws `NotReadyError`, whose

@@ -543,4 +543,29 @@ describe('GET /app', () => {
     expect(s.permissions?.requested).toEqual({ issues: 'write', metadata: 'read' });
     expect(appCalls(gh.calls)).toBe(1);
   });
+
+  test('a failed read is reported, not kept: the next status() reads again', async () => {
+    let fail = true;
+    const { app } = setup(
+      {
+        ...routes,
+        'GET /app': () => (fail ? { status: 503, body: { message: 'unavailable' } } : routes['GET /app']),
+      },
+      { credentials: provided, manifest },
+    );
+    const down = await app.status();
+    expect(down).toMatchObject({ ready: false, error: expect.stringContaining('HTTP 503') });
+    expect(down.appId).toBeUndefined();
+
+    fail = false;
+    expect(await app.status()).toMatchObject({ appId: '42', slug: 'foreman-bot', ready: true });
+  });
+
+  test('a created app reports the ID and slug it was stored with', async () => {
+    const { app } = setup(
+      { ...routes, 'GET /app': { body: { id: 1, slug: 'renamed-on-github' } } },
+      { manifest, store: withState({ app: { appId: '1', slug: 's', privateKey: keys.privateKey, clientId: 'Iv1' } }) },
+    );
+    expect(await app.status()).toMatchObject({ appId: '1', slug: 's' });
+  });
 });
