@@ -1,5 +1,3 @@
-# @astropods/github-appsdk
-
 Run an agent on GitHub as its own GitHub App instead of a person's token. Changes
 it makes are signed by the app (`<app>[bot]`), and it gets the app's own rate
 limit and permissions.
