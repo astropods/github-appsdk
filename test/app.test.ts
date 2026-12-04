@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { type GitHubAppOptions, NotReadyError, UntrustedOriginError, createGitHubApp, memorySecretStore } from '../src';
+import { type GitHubAppOptions, NotReadyError, createGitHubApp, memorySecretStore } from '../src';
 import { type StoredState, stateStore } from '../src/store';
 import { signState } from '../src/state';
 import { fakeGitHub, keys, tokenReply } from './helpers';
@@ -386,40 +386,30 @@ describe('the setup flow', () => {
   });
 });
 
-describe('allowedOrigins', () => {
-  const fromHost = (req: Request) => new URL(req.url).origin;
-
-  test('a publicUrl function needs allowedOrigins, and they must be http(s) URLs', () => {
-    expect(() => setup({}, { manifest, publicUrl: fromHost })).toThrow(/needs allowedOrigins/);
-    expect(() => setup({}, { manifest, publicUrl: fromHost, allowedOrigins: ['not a url'] })).toThrow(/not a URL/);
-    expect(() => setup({}, { manifest, publicUrl: fromHost, allowedOrigins: ['ftp://x.example'] })).toThrow(
-      /http or https/,
-    );
+describe('publicUrl', () => {
+  test('is a configured http(s) URL, never a function of the request', () => {
+    const fromHost = ((req: Request) => new URL(req.url).origin) as unknown as string;
+    expect(() => setup({}, { manifest, publicUrl: fromHost })).toThrow(/string from configuration/);
+    expect(() => setup({}, { manifest, publicUrl: 'not a url' })).toThrow(/not a URL/);
+    expect(() => setup({}, { manifest, publicUrl: 'ftp://x.example' })).toThrow(/http or https/);
+    expect(() => setup({}, { manifest, publicUrl: 'https://x.example/?a=1' })).toThrow(/query or fragment/);
   });
 
-  test('a forged Host gets no manifest, so GitHub is never told to redirect there', async () => {
-    const { app } = setup({}, { manifest, publicUrl: fromHost, allowedOrigins: [PUBLIC] });
+  test('a forged Host changes nothing GitHub is sent', async () => {
+    const { app } = setup({}, { manifest });
     const forged = new Request('https://evil.example/github-app/create', {
       method: 'POST',
       headers: { origin: 'https://evil.example' },
     });
-    const res = await app.handle(forged);
-    expect(res?.status).toBe(400);
-    expect(await res?.text()).not.toContain('evil.example/github-app/callback');
-
+    // The create is refused (its Origin isn't the agent's), and the page never names evil.example.
+    expect((await app.handle(forged))?.status).toBe(403);
+    const page = await app.handle(new Request('https://evil.example/github-app'));
+    expect(await page?.text()).not.toContain('evil.example');
     const real = await app.handle(req('/github-app/create', { method: 'POST', headers: { origin: PUBLIC } }));
     expect(real?.status).toBe(200);
-  });
-
-  test('a string publicUrl is its own allowed origin', async () => {
-    const { app } = setup({}, { manifest });
-    const elsewhere = new Request('https://evil.example/github-app');
-    expect((await app.handle(elsewhere))?.status).toBe(200);
-    // A string publicUrl doesn't follow the request, so nothing is built on evil.example.
-    expect(await (await app.handle(elsewhere))?.text()).not.toContain('evil.example');
-  });
-
-  test('UntrustedOriginError names the origin', () => {
-    expect(new UntrustedOriginError('https://evil.example').message).toContain('https://evil.example');
+    // The manifest's redirect is built on the configured URL. Values are HTML-escaped in the page.
+    const html = (await real?.text()) ?? '';
+    const manifestJson = /name="manifest" value="([^"]+)"/.exec(html)?.[1]?.replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
+    expect(JSON.parse(manifestJson ?? '{}').redirect_url).toBe(`${PUBLIC}/github-app/callback`);
   });
 });
