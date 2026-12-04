@@ -90,10 +90,10 @@ export async function convertManifestCode(ep: Endpoints, code: string): Promise<
   };
 }
 
-/** The app as GitHub knows it, read with its own JWT. Used to learn a provided app's slug. */
 /** Permission levels by name, e.g. `{ issues: 'write', metadata: 'read' }`. */
 export type Permissions = Record<string, string>;
 
+/** The app as GitHub knows it, read with its own JWT: its slug, and the permissions it asks for. */
 export function getApp(
   ep: Endpoints,
   jwt: string,

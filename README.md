@@ -134,7 +134,9 @@ try {
 - **Each person is kept under a key you pick**, such as their chat user ID.
 - **`signInUrl(key)` is a link that works once, for ten minutes.** Whoever opens
   it decides which GitHub account `key` acts as, so send it only to that person,
-  privately. GitHub asks them which account to use.
+  privately. GitHub asks them which account to use. The key isn't in the link:
+  it's kept in the store under the link's nonce, and taken out when the link is
+  used, so a link works once across restarts too.
 - **`token(key)` returns their token.** It's renewed when it's close to
   expiring, once for concurrent callers. When the sign-in can't be renewed it
   throws `SignInRequiredError`.
@@ -145,7 +147,14 @@ try {
   `clientId` and `clientSecret` in `credentials`. `authorize` doesn't apply to
   the callback, since people who sign in aren't setup admins. The signed,
   single-use state is the check.
-- `onUserSignIn(key, user)` runs after a sign-in, for example to confirm it in chat.
+- `onUserSignIn(key, user)` runs after a sign-in, for example to confirm it in
+  chat. The sign-in is already saved, so an error it throws is ignored: handle
+  and report your own.
+- **Renewal never undoes a sign-out or a newer sign-in.** If someone signs out
+  or signs in again while their token is being renewed, that wins, and the
+  token the renewal got is revoked.
+- **Writes are serialized within a process.** Several processes sharing one
+  store need a `SecretStore` that does its own locking.
 
 ## Security
 

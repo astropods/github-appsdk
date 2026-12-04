@@ -18,8 +18,6 @@ const sign = (secret: string, payload: string) =>
 export interface StateClaims {
   /** Purpose: absent for setup, `user` for a person's sign-in. */
   p?: 'user';
-  /** For sign-in: the caller's key for the person. */
-  k?: string;
 }
 
 export interface StatePayload extends StateClaims {

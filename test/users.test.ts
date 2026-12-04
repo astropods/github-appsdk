@@ -116,7 +116,7 @@ describe('the sign-in callback', () => {
 
   test('refuses a forged state, and a setup state passed off as a sign-in', async () => {
     const { app, gh } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
-    const forged = signState('not-the-secret', T0, { p: 'user', k: 'U123' });
+    const forged = signState('not-the-secret', T0, { p: 'user' });
     expect((await app.handle(callback(forged)))?.status).toBe(400);
     const setupState = signState('sekrit', T0);
     expect((await app.handle(callback(setupState)))?.status).toBe(400);
@@ -257,5 +257,143 @@ describe('the manifest', () => {
     expect(m.callback_urls).toEqual([`${PUBLIC}/github-app/user/callback`]);
     expect(m.request_oauth_on_install).toBe(false);
     expect((await manifestOf(await off.app.handle(post()))).callback_urls).toBeUndefined();
+  });
+});
+
+describe('sign-in under concurrency, restarts and failures', () => {
+  /** A fake GitHub whose refresh answer waits until the test releases it. */
+  function heldRefresh() {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    return { gate, release: () => release() };
+  }
+
+  async function signedInAt(expiresSoon: boolean) {
+    const secrets = created();
+    const s = setup({ 'POST /login/oauth/access_token': grant('ghu_one') }, { store: secrets });
+    await s.app.handle(callback(stateOf(await s.app.users.signInUrl('U123'))));
+    return { secrets, later: expiresSoon ? T0 + 8 * HOUR - 60_000 : T0 };
+  }
+
+  test('a sign-out during a renewal stays signed out, and the renewed token is revoked', async () => {
+    const { secrets, later } = await signedInAt(true);
+    const held = heldRefresh();
+    const revoked: unknown[] = [];
+    const gh = fakeGitHub({
+      'POST /login/oauth/access_token': () => grant('ghu_renewed'),
+      'DELETE /applications/Iv1.abc/token': (c: Call) => {
+        revoked.push(c.body?.access_token);
+        return { status: 204, body: {} };
+      },
+    });
+    // Hold the refresh's answer until after the sign-out.
+    const slow = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/login/oauth/access_token')) await held.gate;
+      return gh.impl(input, init);
+    }) as typeof fetch;
+    const raced = createGitHubApp({
+      owner: 'astropods',
+      manifest,
+      publicUrl: PUBLIC,
+      authorize: () => false,
+      userSignIn: true,
+      fetch: slow,
+      now: () => later,
+      store: secrets,
+    });
+
+    const renewing = raced.users.token('U123');
+    await Bun.sleep(5);
+    await raced.users.signOut('U123');
+    held.release();
+
+    await expect(renewing).rejects.toBeInstanceOf(SignInRequiredError);
+    expect(await secrets.get('user:U123')).toBeUndefined();
+    expect(revoked).toEqual(['ghu_one', 'ghu_renewed']);
+  });
+
+  test('signing in again during a renewal keeps the new sign-in', async () => {
+    const { secrets, later } = await signedInAt(true);
+    const held = heldRefresh();
+    const revoked: unknown[] = [];
+    let exchanges = 0;
+    const gh = fakeGitHub({
+      'GET /user': { body: { login: 'other-account', id: 8 } },
+      'POST /login/oauth/access_token': (c) => {
+        if (c.body?.grant_type === 'refresh_token') return grant('ghu_old_renewed');
+        exchanges++;
+        return grant('ghu_new_account');
+      },
+      'DELETE /applications/Iv1.abc/token': (c) => {
+        revoked.push(c.body?.access_token);
+        return { status: 204, body: {} };
+      },
+    });
+    const slow = (async (input: string | URL | Request, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+      if (body.grant_type === 'refresh_token') await held.gate;
+      return gh.impl(input, init);
+    }) as typeof fetch;
+    const app = createGitHubApp({
+      owner: 'astropods',
+      manifest,
+      publicUrl: PUBLIC,
+      authorize: () => false,
+      userSignIn: true,
+      fetch: slow,
+      now: () => later,
+      store: secrets,
+    });
+
+    const renewing = app.users.token('U123');
+    await Bun.sleep(5);
+    await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    held.release();
+
+    expect(await renewing).toBe('ghu_new_account');
+    expect(exchanges).toBe(1);
+    expect(await app.users.get('U123')).toMatchObject({ login: 'other-account' });
+    expect(revoked).toContain('ghu_old_renewed');
+  });
+
+  test('concurrent first links on a fresh store all work', async () => {
+    const secrets = memorySecretStore({ 'github-app': JSON.stringify({ app: app0 }) });
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_x') }, { store: secrets });
+    const urls = await Promise.all(['U1', 'U2', 'U3'].map((k) => app.users.signInUrl(k)));
+    for (const url of urls) expect((await app.handle(callback(stateOf(url))))?.status).toBe(200);
+    for (const k of ['U1', 'U2', 'U3']) expect(await app.users.get(k)).not.toBeNull();
+  });
+
+  test('a failing onUserSignIn still shows the sign-in as done', async () => {
+    const { app } = setup(
+      { 'POST /login/oauth/access_token': grant('ghu_one') },
+      {
+        onUserSignIn: () => {
+          throw new Error('Slack is down: internal detail');
+        },
+      },
+    );
+    const res = await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    expect(res?.status).toBe(200);
+    expect(await res?.text()).not.toContain('internal detail');
+    expect(await app.users.token('U123')).toBe('ghu_one');
+  });
+
+  test("the state in the link doesn't carry the user key", async () => {
+    const { app } = setup({});
+    const state = stateOf(await app.users.signInUrl('U0SECRETKEY'));
+    const payload = Buffer.from(state.split('.')[0] ?? '', 'base64url').toString('utf8');
+    expect(payload).not.toContain('U0SECRETKEY');
+  });
+
+  test('a link works once across restarts sharing the store', async () => {
+    const secrets = created();
+    const first = setup({ 'POST /login/oauth/access_token': grant('ghu_one') }, { store: secrets });
+    const state = stateOf(await first.app.users.signInUrl('U123'));
+    expect((await first.app.handle(callback(state)))?.status).toBe(200);
+    const restarted = setup({ 'POST /login/oauth/access_token': grant('ghu_two') }, { store: secrets });
+    expect((await restarted.app.handle(callback(state)))?.status).toBe(400);
   });
 });

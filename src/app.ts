@@ -27,7 +27,7 @@ import { appJwt, normalizePrivateKey } from './jwt.js';
 import { type ManifestOptions, type OwnerType, buildManifest, installUrl, manifestPostUrl } from './manifest.js';
 import { type Page, page } from './pages.js';
 import { type SecretStore, memorySecretStore } from './secrets.js';
-import { newStateSecret, readState, signState, verifyState } from './state.js';
+import { type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
 import { type StoredState, stateStore } from './store.js';
 
 /** An app made beforehand, passed in as configuration. */
@@ -73,7 +73,11 @@ export interface GitHubAppOptions {
    * `clientId` and `clientSecret` passed in.
    */
   userSignIn?: boolean;
-  /** Called after a person signs in, e.g. to tell them in chat. */
+  /**
+   * Called after a person signs in, e.g. to tell them in chat. The sign-in is
+   * already saved, so an error it throws is ignored rather than shown to them
+   * as a failed sign-in: handle and report your own errors.
+   */
   onUserSignIn?: (userKey: string, user: GitHubUser) => void | Promise<void>;
   /** Default https://api.github.com. */
   apiUrl?: string;
@@ -187,6 +191,9 @@ export class SignInRequiredError extends Error {
   }
 }
 
+/** Where unused sign-in links are kept in the secret store. */
+const SIGN_INS_KEY = 'sign-ins';
+
 /** A sign-in link lasts this long. */
 const SIGN_IN_TTL_MS = 10 * 60 * 1000;
 
@@ -232,6 +239,29 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     slug?: string;
   }
 
+  /**
+   * Runs `fn` after every earlier call has finished. Everything that reads and
+   * then writes stored state goes through here, so two requests can't each
+   * load the same state and have the later save drop the earlier one. It
+   * serializes within this process; a store shared by several processes needs
+   * its own locking.
+   */
+  let queue: Promise<unknown> = Promise.resolve();
+  function serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = queue.then(fn, fn);
+    queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Applies `fn` to the stored state and saves the result, unless `fn` returns it unchanged. */
+  const update = (fn: (state: StoredState) => StoredState) =>
+    serialize(async () => {
+      const state = await store.load();
+      const next = fn(state);
+      if (next !== state) await store.save(next);
+      return next;
+    });
+
   async function creds(state?: StoredState): Promise<Creds | null> {
     if (provided) return { appId: provided.appId, privateKey: provided.privateKey, source: 'provided' };
     const app = (state ?? (await store.load())).app;
@@ -252,7 +282,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     if (state.installationId) return state.installationId;
     const found = await findInstallation(ep, jwtFor(c), opts.owner);
     if (!found) return null;
-    await store.save({ ...(await store.load()), installationId: found.id });
+    await update((s) => ({ ...s, installationId: found.id }));
     return found.id;
   }
 
@@ -270,8 +300,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       // A remembered installation that GitHub no longer knows was removed:
       // forget it, so the next call looks again instead of failing forever.
       if (err instanceof GitHubAppError && err.status === 404 && !provided?.installationId) {
-        const latest = await store.load();
-        if (latest.installationId === id) await store.save({ ...latest, installationId: undefined });
+        await update((s) => (s.installationId === id ? { ...s, installationId: undefined } : s));
       }
       throw err;
     }
@@ -321,11 +350,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   }
 
   async function stateSecret(): Promise<string> {
-    const state = await store.load();
-    if (state.stateSecret) return state.stateSecret;
-    const secret = newStateSecret();
-    await store.save({ ...state, stateSecret: secret });
-    return secret;
+    const state = await update((s) => (s.stateSecret ? s : { ...s, stateSecret: newStateSecret() }));
+    return state.stateSecret as string;
   }
 
   const publicUrl = (req: Request) =>
@@ -399,9 +425,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, 502);
     }
     app.privateKey = normalizePrivateKey(app.privateKey);
-    const state = await store.load();
     // A fresh secret so the state that brought this callback can't be used again.
-    await store.save({ ...state, app, installationId: undefined, stateSecret: newStateSecret() });
+    await update((s) => ({ ...s, app, installationId: undefined, stateSecret: newStateSecret() }));
     cached = null;
     return redirect(installUrl(webUrl, app.slug));
   }
@@ -420,7 +445,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
             400,
           );
         }
-        if (!provided?.installationId) await store.save({ ...(await store.load()), installationId: id });
+        if (!provided?.installationId) await update((s) => ({ ...s, installationId: id }));
         cached = null;
       } catch (err) {
         return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, 502);
@@ -431,8 +456,6 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   // ---- User sign-in --------------------------------------------------------
 
-  /** Sign-in states already used, until they expire, so a link works once. */
-  const usedSignIns = new Map<string, number>();
   /** Renewals in flight per person: GitHub retires a refresh token once it is used. */
   const renewing = new Map<string, Promise<string>>();
 
@@ -459,12 +482,40 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   const saveUser = (userKey: string, user: StoredUser) => secrets.set(userStoreKey(userKey), JSON.stringify(user));
 
+  /**
+   * Sign-in links not yet used, by their state's nonce: whose they are and when
+   * they expire. The key stays here rather than in the state GitHub carries, so
+   * it never shows in a URL. A link is taken out when used, so it works once,
+   * across restarts too.
+   */
+  type PendingSignIns = Record<string, { k: string; e: number }>;
+  async function editSignIns<T>(fn: (pending: PendingSignIns) => T): Promise<T> {
+    return serialize(async () => {
+      const raw = await secrets.get(SIGN_INS_KEY);
+      const pending = (raw ? JSON.parse(raw) : {}) as PendingSignIns;
+      const before = JSON.stringify(pending);
+      for (const [n, { e }] of Object.entries(pending)) if (e < now()) delete pending[n];
+      const out = fn(pending);
+      const after = JSON.stringify(pending);
+      if (after !== before) {
+        if (after === '{}') await secrets.delete(SIGN_INS_KEY);
+        else await secrets.set(SIGN_INS_KEY, after);
+      }
+      return out;
+    });
+  }
+
   async function signInUrl(userKey: string, base?: string): Promise<string> {
     checkUserKey(userKey);
     const client = await oauthClient();
     const root = (base ?? (typeof opts.publicUrl === 'string' ? opts.publicUrl : '')).replace(/\/+$/, '');
     if (!root) throw new Error('signInUrl needs the public URL, since publicUrl is a function of the request');
-    const state = signState(await stateSecret(), now(), { p: 'user', k: userKey }, SIGN_IN_TTL_MS);
+    const secret = await stateSecret();
+    const state = signState(secret, now(), { p: 'user' }, SIGN_IN_TTL_MS);
+    const claims = readState(secret, state, now()) as StatePayload;
+    await editSignIns((pending) => {
+      pending[claims.n] = { k: userKey, e: claims.e };
+    });
     const url = new URL(`${webUrl}/login/oauth/authorize`);
     url.searchParams.set('client_id', client.clientId);
     url.searchParams.set('redirect_uri', `${root}${basePath}${USER_CALLBACK}`);
@@ -479,12 +530,15 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     const fail = (message: string, status = 400) => html({ kind: 'sign-in-error', message }, status);
     const secret = (await store.load()).stateSecret;
     const claims = secret ? readState(secret, url.searchParams.get('state'), now()) : null;
-    if (!claims || claims.p !== 'user' || !claims.k) {
+    if (!claims || claims.p !== 'user') {
       return fail('This sign-in link is not valid or has expired. Ask for a new one.');
     }
-    for (const [n, e] of usedSignIns) if (e < now()) usedSignIns.delete(n);
-    if (usedSignIns.has(claims.n)) return fail('This sign-in link was already used. Ask for a new one.');
-    usedSignIns.set(claims.n, claims.e);
+    const userKey = await editSignIns((pending) => {
+      const entry = pending[claims.n];
+      delete pending[claims.n];
+      return entry?.k;
+    });
+    if (!userKey) return fail('This sign-in link was already used. Ask for a new one.');
 
     if (url.searchParams.get('error')) return fail('Sign-in was cancelled. Ask for a new link to try again.');
     const code = url.searchParams.get('code');
@@ -493,17 +547,33 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       const client = await oauthClient();
       const grant = await exchangeUserCode(ep, client, code, `${publicUrl(req)}${basePath}${USER_CALLBACK}`, now());
       const who = await getAuthenticatedUser(ep, grant.token);
-      const previous = await loadUser(claims.k);
-      await saveUser(claims.k, { ...grant, ...who });
+      const previous = await serialize(async () => {
+        const before = await loadUser(userKey);
+        await saveUser(userKey, { ...grant, ...who });
+        return before;
+      });
       if (previous && previous.token !== grant.token) {
         await revokeUserToken(ep, client, previous.token).catch(() => undefined);
       }
-      await opts.onUserSignIn?.(claims.k, who);
+      // The sign-in is saved whatever the hook does, so its failure isn't shown as one.
+      try {
+        await opts.onUserSignIn?.(userKey, who);
+      } catch {
+        // The hook handles and reports its own errors.
+      }
       return html({ kind: 'signed-in', login: who.login });
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err), 502);
     }
   }
+
+  /** Forgets `userKey`'s sign-in, but only if it is still `seen`: a newer one is kept. */
+  const forgetIfUnchanged = (userKey: string, seen: StoredUser) =>
+    serialize(async () => {
+      const current = await loadUser(userKey);
+      if (current && current.token === seen.token) await secrets.delete(userStoreKey(userKey));
+      return current && current.token !== seen.token ? current : null;
+    });
 
   async function renew(userKey: string, user: StoredUser): Promise<string> {
     const client = await oauthClient();
@@ -513,13 +583,26 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     } catch (err) {
       // The refresh token expired, was revoked, or was already used: they sign in again.
       if (err instanceof GitHubAppError && err.code === 'bad_refresh_token') {
-        await secrets.delete(userStoreKey(userKey));
+        // A sign-in that landed during the refresh is theirs now: keep it.
+        const newer = await forgetIfUnchanged(userKey, user);
+        if (newer) return newer.token;
         throw new SignInRequiredError(userKey);
       }
       throw err;
     }
-    await saveUser(userKey, { ...user, ...grant });
-    return grant.token;
+    // Save only over the sign-in this renewal started from. If they signed out,
+    // or signed in again, while GitHub answered, that wins, and the grant just
+    // made is revoked rather than left live.
+    const outcome = await serialize(async () => {
+      const current = await loadUser(userKey);
+      if (!current || current.token !== user.token) return { current, saved: false };
+      await saveUser(userKey, { ...current, ...grant });
+      return { current, saved: true };
+    });
+    if (outcome.saved) return grant.token;
+    await revokeUserToken(ep, client, grant.token).catch(() => undefined);
+    if (!outcome.current) throw new SignInRequiredError(userKey);
+    return outcome.current.token;
   }
 
   async function userToken(userKey: string): Promise<string> {
@@ -529,7 +612,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     if (!user) throw new SignInRequiredError(userKey);
     if (!user.expiresAt || user.expiresAt - REFRESH_MARGIN_MS > now()) return user.token;
     if (!user.refreshToken || (user.refreshExpiresAt && user.refreshExpiresAt <= now())) {
-      await secrets.delete(userStoreKey(userKey));
+      const newer = await forgetIfUnchanged(userKey, user);
+      if (newer) return newer.token;
       throw new SignInRequiredError(userKey);
     }
     let pending = renewing.get(userKey);
@@ -550,10 +634,12 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   async function signOut(userKey: string): Promise<void> {
     checkUserKey(userKey);
     const client = await oauthClient();
-    const user = await loadUser(userKey);
-    if (!user) return;
-    await secrets.delete(userStoreKey(userKey));
-    await revokeUserToken(ep, client, user.token).catch(() => undefined);
+    const user = await serialize(async () => {
+      const current = await loadUser(userKey);
+      if (current) await secrets.delete(userStoreKey(userKey));
+      return current;
+    });
+    if (user) await revokeUserToken(ep, client, user.token).catch(() => undefined);
   }
 
   async function handle(req: Request): Promise<Response | null> {
