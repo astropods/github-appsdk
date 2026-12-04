@@ -480,3 +480,17 @@ describe('publicUrl', () => {
     expect(JSON.parse(manifestJson ?? '{}').redirect_url).toBe(`${PUBLIC}/github-app/callback`);
   });
 });
+
+describe('basePath', () => {
+  test('must be a path that names something, not / or a relative path', () => {
+    expect(() => setup({}, { manifest, basePath: '/' })).toThrow(/must be a path/);
+    expect(() => setup({}, { manifest, basePath: 'github-app' })).toThrow(/must be a path/);
+    expect(() => setup({}, { manifest, basePath: '/a b' })).toThrow(/must be a path/);
+  });
+
+  test('a nested base path works, with or without a trailing slash', async () => {
+    const { app } = setup({}, { manifest, basePath: '/agents/foreman/github/' });
+    expect((await app.handle(req('/agents/foreman/github')))?.status).toBe(200);
+    expect(await app.handle(req('/github-app'))).toBeNull();
+  });
+});

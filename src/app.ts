@@ -229,6 +229,19 @@ function sameSecret(a: string, b: string): boolean {
 /** Tokens are renewed this long before they expire. */
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
+/**
+ * The base path without a trailing slash. It must start with a slash and name
+ * a path: '/' would make `handle()` claim every route, and one without a
+ * leading slash would never match.
+ */
+function checkBasePath(basePath: string): string {
+  const trimmed = basePath.replace(/\/+$/, '');
+  if (!/^(\/[A-Za-z0-9._~-]+)+$/.test(trimmed)) {
+    throw new Error(`basePath ${JSON.stringify(basePath)} must be a path such as /github-app, not / or a relative path`);
+  }
+  return trimmed;
+}
+
 /** The public URL without a trailing slash, after checking it is an http(s) URL with no query. */
 function checkPublicUrl(url: unknown): string {
   if (typeof url !== 'string') {
@@ -305,7 +318,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   /** The configured public URL, the only base for links handed to GitHub. Never read from a request. */
   const base = checkPublicUrl(opts.publicUrl);
   const ownerType = opts.ownerType ?? 'organization';
-  const basePath = (opts.basePath ?? '/github-app').replace(/\/+$/, '');
+  const basePath = checkBasePath(opts.basePath ?? '/github-app');
   const webUrl = (opts.webUrl ?? 'https://github.com').replace(/\/+$/, '');
   const ep: Endpoints = {
     apiUrl: (opts.apiUrl ?? 'https://api.github.com').replace(/\/+$/, ''),
