@@ -191,9 +191,15 @@ try {
 - **`authorize` guards setup.** Every setup route calls it, including GitHub's
   redirects. Gate it on a verified identity, e.g. an email allowlist checked
   against your load balancer's signed identity header.
-- **The callback can't be forged.** The `state` sent to GitHub is signed with a
-  secret kept in the store and expires after GitHub's one-hour limit. It's
-  replaced once used.
+- **The callback can't be forged or replayed.** The `state` sent to GitHub is
+  signed with a secret kept in the store and expires after GitHub's one-hour
+  limit. It works once, even when setup fails, and only in the browser that
+  started it, which holds an HttpOnly `SameSite=Lax` cookie set by
+  `POST /create`.
+- **Only an app owned by `owner` is adopted.** The callback checks the owner
+  GitHub reports for the new app, so a code for an app someone else made can't
+  hand this deployment their app and key. If two setups finish at once, the
+  first app is kept.
 - **Setup starts only from the setup page.** `POST /create` refuses requests a
   browser marks as cross-site, or that carry another `Origin`.
 - **One app per store.** Creating a second app over an existing one is refused,

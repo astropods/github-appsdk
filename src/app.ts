@@ -6,7 +6,7 @@
  * the account, by hand, and `token()` then mints installation tokens.
  */
 
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   type Endpoints,
   GitHubAppError,
@@ -28,7 +28,7 @@ import { appJwt, normalizePrivateKey } from './jwt.js';
 import { type ManifestOptions, type OwnerType, buildManifest, installUrl, manifestPostUrl } from './manifest.js';
 import { type Page, page } from './pages.js';
 import { type SecretStore, memorySecretStore } from './secrets.js';
-import { type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
+import { STATE_TTL_MS, type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
 import { type StoredState, stateStore } from './store.js';
 
 /** An app made beforehand, passed in as configuration. */
@@ -260,6 +260,21 @@ export class SignInRequiredError extends Error {
   }
 }
 
+/** Where setups started and not yet called back are kept in the secret store. */
+const SETUPS_KEY = 'setups';
+/** The cookie that ties a setup to the browser that started it. */
+const SETUP_COOKIE = 'github_app_setup';
+
+const hashOf = (value: string) => createHash('sha256').update(value).digest('base64url');
+
+function cookieValue(req: Request, name: string): string | undefined {
+  for (const part of (req.headers.get('cookie') ?? '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return v.join('=');
+  }
+  return undefined;
+}
+
 /** Where unused sign-in links are kept in the secret store. */
 const SIGN_INS_KEY = 'sign-ins';
 
@@ -474,6 +489,39 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return html({ kind: 'status', status: s, owner: opts.owner, createPath: `${basePath}/create`, publicUrl: base });
   }
 
+  /**
+   * A record of entries by nonce, each with an expiry `e`, kept in the secret
+   * store under `key`. Expired entries are dropped on every edit, and `fn`
+   * runs under the store lock, so a read and its write can't interleave.
+   */
+  function editPending<E extends { e: number }, T>(key: string, fn: (pending: Record<string, E>) => T): Promise<T> {
+    return serialize(async () => {
+      const raw = await secrets.get(key);
+      const pending = (raw ? JSON.parse(raw) : {}) as Record<string, E>;
+      const before = JSON.stringify(pending);
+      for (const [n, { e }] of Object.entries(pending)) if (e < now()) delete pending[n];
+      const out = fn(pending);
+      const after = JSON.stringify(pending);
+      if (after !== before) {
+        if (after === '{}') await secrets.delete(key);
+        else await secrets.set(key, after);
+      }
+      return out;
+    });
+  }
+
+  /**
+   * Setups started and not yet called back, by their state's nonce, each with
+   * a hash of the cookie set on the browser that started it. A state works
+   * once, and only in that browser.
+   */
+  type PendingSetups = Record<string, { e: number; b: string }>;
+  const editSetups = <T>(fn: (pending: PendingSetups) => T) => editPending(SETUPS_KEY, fn);
+
+  const secure = new URL(base).protocol === 'https:';
+  const setupCookie = (value: string, maxAge: number) =>
+    `${SETUP_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=${basePath || '/'}; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+
   async function create(req: Request): Promise<Response> {
     if (!sameOrigin(req)) return html({ kind: 'error', message: 'Setup has to start from this page.' }, 403);
     if (await creds()) {
@@ -485,33 +533,70 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       setupUrl: `${base}${basePath}/installed`,
       callbackUrl: opts.userSignIn ? `${base}${basePath}${USER_CALLBACK}` : undefined,
     });
-    return html({
+    const secret = await stateSecret();
+    const state = signState(secret, now());
+    const claims = readState(secret, state, now()) as StatePayload;
+    // Tie the state to this browser: GitHub's redirect back is a top-level
+    // GET, which carries a SameSite=Lax cookie.
+    const browser = randomBytes(24).toString('base64url');
+    await editSetups((pending) => {
+      pending[claims.n] = { e: claims.e, b: hashOf(browser) };
+    });
+    const res = html({
       kind: 'redirect-form',
-      action: manifestPostUrl(webUrl, opts.owner, ownerType, signState(await stateSecret(), now())),
+      action: manifestPostUrl(webUrl, opts.owner, ownerType, state),
       manifest: JSON.stringify(manifest),
     });
+    res.headers.append('Set-Cookie', setupCookie(browser, Math.floor(STATE_TTL_MS / 1000)));
+    return res;
   }
 
   async function callback(req: Request): Promise<Response> {
     const url = new URL(req.url);
+    const fail = (message: string, status = 400) => {
+      const res = html({ kind: 'error', message }, status);
+      res.headers.append('Set-Cookie', setupCookie('', 0));
+      return res;
+    };
     const secret = (await store.load()).stateSecret;
-    if (!secret || !verifyState(secret, url.searchParams.get('state'), now())) {
-      return html({ kind: 'error', message: 'This setup link is not valid or has expired. Start again.' }, 400);
+    const state = url.searchParams.get('state');
+    const claims = secret && verifyState(secret, state, now()) ? readState(secret, state, now()) : null;
+    if (!claims) return fail('This setup link is not valid or has expired. Start again.');
+    // Spend the state now, whatever happens next, and only in the browser that started it.
+    const browser = cookieValue(req, SETUP_COOKIE);
+    const started = await editSetups((pending) => {
+      const entry = pending[claims.n];
+      delete pending[claims.n];
+      return entry;
+    });
+    if (!started) return fail('This setup link was already used or has expired. Start again.');
+    if (!browser || !sameSecret(started.b, hashOf(browser))) {
+      return fail('Finish setup in the browser that started it. Start again.');
     }
     const code = url.searchParams.get('code');
-    if (!code) return html({ kind: 'error', message: 'GitHub sent no code. Start again.' }, 400);
+    if (!code) return fail('GitHub sent no code. Start again.');
     if (await creds()) return redirect(`${base}${basePath}`);
     let app: Awaited<ReturnType<typeof convertManifestCode>>;
     try {
       app = await convertManifestCode(ep, code);
     } catch (err) {
-      return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, 502);
+      return fail(err instanceof Error ? err.message : String(err), 502);
+    }
+    // Only an app owned by the configured owner is adopted, so a code for an
+    // app someone else made can't hand this deployment their app and key.
+    if (app.owner?.toLowerCase() !== opts.owner.toLowerCase()) {
+      return fail(`That app belongs to ${app.owner ?? 'another account'}, not ${opts.owner}. Create it on ${opts.owner}.`);
     }
     app.privateKey = normalizePrivateKey(app.privateKey);
-    // A fresh secret so the state that brought this callback can't be used again.
-    await update((s) => ({ ...s, app, installationId: undefined, stateSecret: newStateSecret() }));
+    // Keep the first app if two setups finished at once, so neither overwrites the other.
+    const saved = await update((s) => (s.app ? s : { ...s, app, installationId: undefined }));
+    if (saved.app?.appId !== app.appId) {
+      return fail(`Another app, ${saved.app?.slug}, was set up at the same time. Delete ${app.slug} on GitHub.`, 409);
+    }
     cached = null;
-    return redirect(installUrl(webUrl, app.slug));
+    const res = redirect(installUrl(webUrl, app.slug));
+    res.headers.append('Set-Cookie', setupCookie('', 0));
+    return res;
   }
 
   async function installed(req: Request): Promise<Response> {
@@ -581,21 +666,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     c?: string;
   }
   type PendingSignIns = Record<string, PendingSignIn>;
-  async function editSignIns<T>(fn: (pending: PendingSignIns) => T): Promise<T> {
-    return serialize(async () => {
-      const raw = await secrets.get(SIGN_INS_KEY);
-      const pending = (raw ? JSON.parse(raw) : {}) as PendingSignIns;
-      const before = JSON.stringify(pending);
-      for (const [n, { e }] of Object.entries(pending)) if (e < now()) delete pending[n];
-      const out = fn(pending);
-      const after = JSON.stringify(pending);
-      if (after !== before) {
-        if (after === '{}') await secrets.delete(SIGN_INS_KEY);
-        else await secrets.set(SIGN_INS_KEY, after);
-      }
-      return out;
-    });
-  }
+  const editSignIns = <T>(fn: (pending: PendingSignIns) => T) => editPending(SIGN_INS_KEY, fn);
 
   async function signInUrl(userKey: string, options: SignInUrlOptions = {}): Promise<string> {
     checkUserKey(userKey);

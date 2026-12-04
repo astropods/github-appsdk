@@ -68,6 +68,7 @@ interface ConversionResponse {
   client_secret?: string;
   webhook_secret?: string | null;
   html_url?: string;
+  owner?: { login?: string } | null;
 }
 
 /** Trades the one-time code from the manifest callback for the new app's credentials. */
@@ -87,6 +88,7 @@ export async function convertManifestCode(ep: Endpoints, code: string): Promise<
     clientSecret: app.client_secret,
     webhookSecret: app.webhook_secret ?? undefined,
     htmlUrl: app.html_url,
+    owner: app.owner?.login,
   };
 }
 

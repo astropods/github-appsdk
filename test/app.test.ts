@@ -246,8 +246,20 @@ describe('status', () => {
 describe('the setup flow', () => {
   const conversion = {
     status: 201,
-    body: { id: 77, slug: 'foreman-astropods', pem: keys.privateKey, client_id: 'Iv1', client_secret: 'cs', webhook_secret: null, html_url: 'https://github.com/apps/foreman-astropods' },
+    body: { id: 77, slug: 'foreman-astropods', pem: keys.privateKey, client_id: 'Iv1', client_secret: 'cs', webhook_secret: null, html_url: 'https://github.com/apps/foreman-astropods', owner: { login: 'astropods' } },
   };
+
+  /** Starts setup as a browser would, returning the state GitHub carries and the cookie it set. */
+  async function startSetup(app: ReturnType<typeof setup>['app']) {
+    const res = await app.handle(req('/github-app/create', { method: 'POST' }));
+    const state = decodeURIComponent(/state=([^"&]+)/.exec((await res?.text()) ?? '')?.[1] ?? '');
+    const cookie = /github_app_setup=([^;]+)/.exec(res?.headers.get('set-cookie') ?? '')?.[1] ?? '';
+    return { state, cookie };
+  }
+  const callbackAs = (state: string, cookie: string, code = 'abc') =>
+    req(`/github-app/callback?code=${code}&state=${encodeURIComponent(state)}`, {
+      headers: { cookie: `github_app_setup=${cookie}` },
+    });
 
   test('ignores paths outside the base path', async () => {
     const { app } = setup({}, { manifest });
@@ -310,18 +322,73 @@ describe('the setup flow', () => {
 
   test('stores the created app, then sends the browser to install it', async () => {
     const { app, store } = setup({ 'POST /app-manifests/abc/conversions': conversion }, { manifest });
-    const formBody = await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text();
-    const state = decodeURIComponent(/state=([^"&]+)/.exec(formBody ?? '')?.[1] ?? '');
+    const { state, cookie } = await startSetup(app);
+    expect(cookie).not.toBe('');
 
-    const res = await app.handle(req(`/github-app/callback?code=abc&state=${encodeURIComponent(state)}`));
+    const res = await app.handle(callbackAs(state, cookie));
 
     expect(res?.status).toBe(303);
     expect(res?.headers.get('location')).toBe('https://github.com/apps/foreman-astropods/installations/new');
     const saved = await store.load();
     expect(saved.app).toMatchObject({ appId: '77', slug: 'foreman-astropods', clientId: 'Iv1' });
     // The state that brought the callback is spent.
-    const again = await app.handle(req(`/github-app/callback?code=abc&state=${encodeURIComponent(state)}`));
+    const again = await app.handle(callbackAs(state, cookie));
     expect(again?.status).toBe(400);
+  });
+
+  test('sets the setup cookie HttpOnly and SameSite=Lax, and Secure on https', async () => {
+    const { app } = setup({}, { manifest });
+    const res = await app.handle(req('/github-app/create', { method: 'POST' }));
+    const set = res?.headers.get('set-cookie') ?? '';
+    expect(set).toContain('HttpOnly');
+    expect(set).toContain('SameSite=Lax');
+    expect(set).toContain('Secure');
+    expect(set).toContain('Path=/github-app');
+  });
+
+  test('a setup link works only in the browser that started it', async () => {
+    const { app, gh, store } = setup({ 'POST /app-manifests/abc/conversions': conversion }, { manifest });
+    const { state } = await startSetup(app);
+
+    const elsewhere = await app.handle(callbackAs(state, 'another-browser'));
+    expect(elsewhere?.status).toBe(400);
+    expect(await elsewhere?.text()).toContain('browser that started it');
+    expect(gh.calls).toHaveLength(0);
+    expect((await store.load()).app).toBeUndefined();
+  });
+
+  test("refuses an app that isn't owned by the configured owner, and stores nothing", async () => {
+    const theirs = { ...conversion, body: { ...conversion.body, slug: 'mallory-app', owner: { login: 'mallory' } } };
+    const { app, store } = setup({ 'POST /app-manifests/abc/conversions': theirs }, { manifest });
+    const { state, cookie } = await startSetup(app);
+
+    const res = await app.handle(callbackAs(state, cookie));
+    expect(res?.status).toBe(400);
+    expect(await res?.text()).toContain('belongs to mallory');
+    expect((await store.load()).app).toBeUndefined();
+  });
+
+  test('a failed conversion spends the state', async () => {
+    const { app } = setup({ 'POST /app-manifests/abc/conversions': { status: 422, body: { message: 'expired' } } }, { manifest });
+    const { state, cookie } = await startSetup(app);
+    expect((await app.handle(callbackAs(state, cookie)))?.status).toBe(502);
+    const again = await app.handle(callbackAs(state, cookie));
+    expect(again?.status).toBe(400);
+    expect(await again?.text()).toContain('already used');
+  });
+
+  test('two setups finishing at once keep the first app', async () => {
+    const second = { ...conversion, body: { ...conversion.body, id: 78, slug: 'foreman-astropods-2' } };
+    const { app, store } = setup(
+      { 'POST /app-manifests/abc/conversions': conversion, 'POST /app-manifests/def/conversions': second },
+      { manifest },
+    );
+    const one = await startSetup(app);
+    const two = await startSetup(app);
+    const [a, b] = await Promise.all([app.handle(callbackAs(one.state, one.cookie)), app.handle(callbackAs(two.state, two.cookie, 'def'))]);
+    const statuses = [a?.status, b?.status].sort();
+    expect(statuses).toEqual([303, 409]);
+    expect((await store.load()).app?.appId).toBe('77');
   });
 
   test('rejects a callback with a forged or missing state', async () => {
