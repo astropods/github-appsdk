@@ -78,7 +78,7 @@ export interface GitHubAppOptions {
    * Let people sign in to GitHub through the app, so it can act as them with
    * `users.token()`. Off by default. A created app gets the sign-in callback
    * registered; a provided app needs it added on its settings page, and its
-   * `clientId` and `clientSecret` passed in.
+   * `clientSecret` passed in with its credentials.
    */
   userSignIn?: boolean;
   /**
@@ -400,7 +400,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return { id: String(app.id), slug: app.slug };
   }
 
-  /** The installation on the owner: configured, remembered, or looked up and remembered. */
+  /** The installation on the owner: remembered, or looked up and remembered. */
   async function installationId(c: Creds, state: StoredState): Promise<number | null> {
     if (state.installationId) return state.installationId;
     const found = await findInstallation(ep, jwtFor(c), opts.owner);
