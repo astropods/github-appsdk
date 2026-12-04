@@ -61,6 +61,25 @@ describe('encryptedFileStore', () => {
     await expect(wrong.get('a')).rejects.toThrow(/cannot be recovered without the original key/);
   });
 
+  test('a truncated tag or an IV of another length is refused', async () => {
+    const file = await tempFile();
+    const key = generateStoreKey();
+    await encryptedFileStore({ file, key }).set('a', '1');
+    const sealed = JSON.parse(await readFile(file, 'utf8'));
+
+    // GCM checks a shortened tag against the start of the real one, so a
+    // 4-byte tag would otherwise pass.
+    const shortTag = Buffer.from(sealed.tag, 'base64').subarray(0, 4).toString('base64');
+    await writeFile(file, JSON.stringify({ ...sealed, tag: shortTag }));
+    await expect(encryptedFileStore({ file, key }).get('a')).rejects.toThrow(/could not decrypt/);
+
+    await writeFile(file, JSON.stringify({ ...sealed, iv: Buffer.alloc(1).toString('base64') }));
+    await expect(encryptedFileStore({ file, key }).get('a')).rejects.toThrow(/could not decrypt/);
+
+    await writeFile(file, JSON.stringify(sealed));
+    expect(await encryptedFileStore({ file, key }).get('a')).toBe('1');
+  });
+
   test('a changed file is refused, not half read', async () => {
     const file = await tempFile();
     const key = generateStoreKey();
