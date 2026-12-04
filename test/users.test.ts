@@ -480,3 +480,23 @@ describe('the confirm step', () => {
     expect(await app.users.get('U123')).toBeNull();
   });
 });
+
+describe('labels', () => {
+  test('lose control, invisible and bidi characters, and are normalized and bounded', async () => {
+    const { cleanLabel } = await import('../src/app');
+    // U+202E (right-to-left override) would show "@ecila" reversed; U+200B is invisible.
+    expect(cleanLabel('Slack user @‮ecila‬')).toBe('Slack user @ ecila');
+    expect(cleanLabel('al​ice \nU1')).toBe('al ice U1');
+    expect(cleanLabel('ｆｕｌｌ')).toBe('full');
+    expect(cleanLabel('​​')).toBeUndefined();
+    expect([...(cleanLabel('x'.repeat(500)) ?? '')].length).toBe(200);
+  });
+
+  test('the confirm page shows the cleaned label', async () => {
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const url = await app.users.signInUrl('U0MALLORY', { label: 'Slack user @‮ecila' });
+    const html = (await (await app.handle(callback(stateOf(url))))?.text()) ?? '';
+    expect(html).not.toContain('‮');
+    expect(html).toContain('Slack user @ ecila');
+  });
+});

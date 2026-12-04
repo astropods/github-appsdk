@@ -152,8 +152,12 @@ export interface SignOutResult {
 
 export interface SignInUrlOptions {
   /**
-   * Who the link is for, as the person should recognize it, e.g.
-   * `Slack user @alice`. The confirm page shows it. Never put in the URL.
+   * Who the link is for, shown on the confirm page so someone sent a
+   * forwarded link can see whose it is. Never put in the URL. Build it from
+   * an ID that is unique and can't be changed, plus where it's from, e.g.
+   * `Slack user U012AB3CD (@alice) in acme.slack.com`. A display name alone
+   * can be copied: anyone can rename themselves "alice". Control, invisible
+   * and bidi characters are removed, so a label shows as what it is.
    */
   label?: string;
 }
@@ -199,6 +203,21 @@ export interface GitHubApp {
 const USER_CALLBACK = '/user/callback';
 /** Where the confirm page posts, under `basePath`. */
 const USER_CONFIRM = '/user/confirm';
+
+/**
+ * A label as the confirm page may show it: NFKC-normalized, with control,
+ * format (invisible, bidi override) and line/paragraph separator characters
+ * removed, whitespace collapsed, and at most 200 characters.
+ */
+export function cleanLabel(label: string | undefined): string | undefined {
+  if (!label) return undefined;
+  const clean = label
+    .normalize('NFKC')
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return [...clean].slice(0, 200).join('') || undefined;
+}
 
 /** Compares two secrets in constant time. */
 function sameSecret(a: string, b: string): boolean {
@@ -580,7 +599,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   async function signInUrl(userKey: string, options: SignInUrlOptions = {}): Promise<string> {
     checkUserKey(userKey);
-    const label = options.label?.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) || undefined;
+    const label = cleanLabel(options.label);
     const client = await oauthClient();
     const root = base;
     const secret = await stateSecret();

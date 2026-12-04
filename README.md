@@ -147,6 +147,11 @@ try {
   and can cancel. Cancel revokes the token. Give every link a `label` the
   person will recognize. Without one, the page can only say "the account that
   asked for this link".
+- **Build the label from an ID that can't be changed.** For example
+  `Slack user U012AB3CD (@alice) in acme.slack.com`, never a display name
+  alone: anyone can rename themselves "alice" and forward their link to Alice.
+  The SDK removes control, invisible and bidi characters, so a label can't be
+  made to look like something else.
 - **Whoever confirms decides which GitHub account `key` acts as.** A label and
   the confirm step make a forwarded link visible to the person who opens it,
   but they can't stop someone who confirms anyway. Send links privately.
