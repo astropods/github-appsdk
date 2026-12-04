@@ -15,6 +15,8 @@ export interface StoredApp {
   webhookSecret?: string;
   /** The app's page on GitHub, e.g. https://github.com/apps/<slug>. */
   htmlUrl?: string;
+  /** The account GitHub says owns the app. */
+  owner?: string;
 }
 
 export interface StoredState {
