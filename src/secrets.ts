@@ -7,7 +7,7 @@
  */
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { chmod, mkdir, open as openFile, readFile, rename } from 'node:fs/promises';
+import { mkdir, open as openFile, readFile, rename, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 /**
@@ -110,6 +110,19 @@ function open(key: Buffer, file: string, text: string): Map<string, string> {
   return new Map(Object.entries(JSON.parse(plain.toString('utf8')) as Record<string, string>));
 }
 
+/**
+ * Refuses a directory any user may write to, like /tmp: anyone there could
+ * replace the store between writes. Group-writable is allowed, since mounted
+ * volumes often are. Skipped where the platform has no POSIX modes.
+ */
+async function refuseSharedDir(dir: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  const info = await stat(dir);
+  if (info.mode & 0o002) {
+    throw new Error(`the secret store's directory ${dir} is writable by any user: use a private directory`);
+  }
+}
+
 /** Flushes a directory's entries, so a rename in it survives a crash. Not every platform can. */
 async function syncDir(dir: string): Promise<void> {
   let handle: Awaited<ReturnType<typeof openFile>> | undefined;
@@ -132,10 +145,11 @@ export interface EncryptedFileStoreOptions {
 
 /**
  * Keeps secrets in one file encrypted with AES-256-GCM. The file is written
- * atomically with mode 0600, in a directory with mode 0700, and every write
- * uses a fresh IV. One process should own the file: writes from this store are
- * applied in order, but two processes writing the same file would overwrite
- * each other.
+ * atomically with mode 0600, and every write uses a fresh IV. A directory the
+ * store creates gets mode 0700; an existing one is used as it is, unless any
+ * user may write to it, which the store refuses. One process should own the
+ * file: writes from this store are applied in order, but two processes
+ * writing the same file would overwrite each other.
  */
 export function encryptedFileStore(opts: EncryptedFileStoreOptions): SecretStore {
   const key = parseKey(opts.key);
@@ -167,19 +181,24 @@ export function encryptedFileStore(opts: EncryptedFileStoreOptions): SecretStore
   }
 
   async function write(next: Map<string, string>): Promise<void> {
-    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.tmp`;
+    const dir = path.dirname(file);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await refuseSharedDir(dir);
+    // A name nobody can guess, created exclusively: 'wx' fails on any file or
+    // symlink already there, so another local user can't plant one to have
+    // this write clobber a file of theirs choosing.
+    const tmp = `${file}.${randomBytes(12).toString('hex')}.tmp`;
     // Flush the new file to disk before it replaces the old one, and the
     // directory after, so a crash can't leave a truncated store: unlike plain
     // JSON, a damaged ciphertext can't be repaired by hand.
-    const handle = await openFile(tmp, 'w', 0o600);
+    const handle = await openFile(tmp, 'wx', 0o600);
     try {
+      await handle.chmod(0o600);
       await handle.writeFile(JSON.stringify(seal(key, next)));
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await chmod(tmp, 0o600);
     await rename(tmp, file);
     await syncDir(path.dirname(file));
     values = next;

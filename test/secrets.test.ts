@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { encryptedFileStore, generateStoreKey, memorySecretStore } from '../src';
@@ -123,5 +123,33 @@ describe('encryptedFileStore', () => {
     await Promise.all(Array.from({ length: 20 }, (_, i) => store.set(`k${i}`, String(i))));
     const again = encryptedFileStore({ file, key });
     for (let i = 0; i < 20; i++) expect(await again.get(`k${i}`)).toBe(String(i));
+  });
+});
+
+describe('encryptedFileStore writes', () => {
+  test('refuse a directory any user may write to', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'appsdk-shared-'));
+    await chmod(dir, 0o777);
+    const store = encryptedFileStore({ file: path.join(dir, 'secrets.json'), key: generateStoreKey() });
+    await expect(store.set('a', '1')).rejects.toThrow(/writable by any user/);
+  });
+
+  test('leave no temp file behind, and use a fresh name each write', async () => {
+    const file = await tempFile();
+    const store = encryptedFileStore({ file, key: generateStoreKey() });
+    await store.set('a', '1');
+    await store.set('b', '2');
+    expect(await readdir(path.dirname(file))).toEqual([path.basename(file)]);
+  });
+
+  test("don't follow a symlink planted at an old predictable temp name", async () => {
+    const file = await tempFile();
+    const store = encryptedFileStore({ file, key: generateStoreKey() });
+    await store.set('a', '1');
+    const victim = path.join(path.dirname(file), 'victim.txt');
+    await writeFile(victim, 'untouched');
+    await symlink(victim, `${file}.${process.pid}.tmp`);
+    await store.set('b', '2');
+    expect(await readFile(victim, 'utf8')).toBe('untouched');
   });
 });
