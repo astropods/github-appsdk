@@ -494,3 +494,19 @@ describe('basePath', () => {
     expect(await app.handle(req('/github-app'))).toBeNull();
   });
 });
+
+describe('page headers', () => {
+  test('send nosniff and a CSP that allows only the pages own script, and forms to GitHub', async () => {
+    const { app } = setup({}, { manifest });
+    const res = await app.handle(req('/github-app/create', { method: 'POST' }));
+    expect(res?.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = res?.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("form-action 'self' https://github.com");
+    // The script on the page is the one the CSP's hash allows.
+    const { createHash } = await import('node:crypto');
+    const script = /<script>([^<]+)<\/script>/.exec((await res?.text()) ?? '')?.[1] ?? '';
+    expect(csp).toContain(`'sha256-${createHash('sha256').update(script).digest('base64')}'`);
+  });
+});

@@ -26,7 +26,7 @@ import {
 } from './github.js';
 import { appJwt, normalizePrivateKey } from './jwt.js';
 import { type ManifestOptions, type OwnerType, buildManifest, installUrl, manifestPostUrl } from './manifest.js';
-import { type Page, page } from './pages.js';
+import { type Page, contentSecurityPolicy, page } from './pages.js';
 import { type SecretStore, memorySecretStore } from './secrets.js';
 import { STATE_TTL_MS, type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
 import { type StoredState, stateStore } from './store.js';
@@ -475,6 +475,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
 
   const redirect = (to: string) => new Response(null, { status: 303, headers: { Location: to } });
+  const csp = contentSecurityPolicy(webUrl);
   const html = (p: Page, status = 200) =>
     new Response(page(p), {
       status,
@@ -482,6 +483,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': csp,
         // Not no-referrer: under it a browser sends `Origin: null` on a form
         // POST, even to the same site, and the create button's origin check
         // would refuse it. same-origin still sends GitHub no referrer.
