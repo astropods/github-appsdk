@@ -31,15 +31,19 @@ import { type SecretStore, memorySecretStore } from './secrets.js';
 import { STATE_TTL_MS, type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
 import { type StoredState, stateStore } from './store.js';
 
-/** An app made beforehand, passed in as configuration. */
+/**
+ * An app made beforehand, passed in as configuration. Everything else about it
+ * (its app ID, its slug, its installation on `owner`) is looked up once.
+ */
 export interface ProvidedCredentials {
-  appId: string;
+  /**
+   * The app's client ID, e.g. `Iv23li...`, from its settings page. It signs the
+   * app's JWT, as GitHub recommends, and identifies it for user sign-in.
+   */
+  clientId: string;
   /** The app's PEM private key. Literal `\n` escapes are accepted. */
   privateKey: string;
-  /** Skips looking the installation up. */
-  installationId?: number;
-  /** The app's OAuth client ID and secret. Needed only for user sign-in. */
-  clientId?: string;
+  /** The app's client secret. Needed only for user sign-in; GitHub shows it once, on the settings page. */
   clientSecret?: string;
 }
 
@@ -334,10 +338,13 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   let cached: InstallationToken | null = null;
   let minting: Promise<InstallationToken> | null = null;
-  let providedSlug: string | null = null;
+  /** A provided app's ID and slug, from GET /app, read once. */
+  let providedApp: Promise<{ id: number; slug: string }> | null = null;
 
   interface Creds {
-    appId: string;
+    /** What signs the app's JWT: the client ID, or the app ID for an app stored without one. */
+    issuer: string;
+    appId?: string;
     privateKey: string;
     source: AppSource;
     slug?: string;
@@ -367,22 +374,26 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     });
 
   async function creds(state?: StoredState): Promise<Creds | null> {
-    if (provided) return { appId: provided.appId, privateKey: provided.privateKey, source: 'provided' };
+    if (provided) return { issuer: provided.clientId, privateKey: provided.privateKey, source: 'provided' };
     const app = (state ?? (await store.load())).app;
-    return app ? { ...app, source: 'created' } : null;
+    return app ? { ...app, issuer: app.clientId ?? app.appId, source: 'created' } : null;
   }
 
-  const jwtFor = (c: Creds) => appJwt(c.appId, c.privateKey, Math.floor(now() / 1000));
+  const jwtFor = (c: Creds) => appJwt(c.issuer, c.privateKey, Math.floor(now() / 1000));
 
-  async function slugOf(c: Creds): Promise<string> {
-    if (c.slug) return c.slug;
-    if (!providedSlug) providedSlug = (await getApp(ep, jwtFor(c))).slug;
-    return providedSlug;
+  /** The app's ID and slug: stored for a created app, looked up once for a provided one. */
+  async function appInfo(c: Creds): Promise<{ id: string; slug: string }> {
+    if (c.appId && c.slug) return { id: c.appId, slug: c.slug };
+    providedApp ??= getApp(ep, jwtFor(c)).catch((err) => {
+      providedApp = null;
+      throw err;
+    });
+    const app = await providedApp;
+    return { id: String(app.id), slug: app.slug };
   }
 
   /** The installation on the owner: configured, remembered, or looked up and remembered. */
   async function installationId(c: Creds, state: StoredState): Promise<number | null> {
-    if (provided?.installationId) return provided.installationId;
     if (state.installationId) return state.installationId;
     const found = await findInstallation(ep, jwtFor(c), opts.owner);
     if (!found) return null;
@@ -403,7 +414,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     } catch (err) {
       // A remembered installation that GitHub no longer knows was removed:
       // forget it, so the next call looks again instead of failing forever.
-      if (err instanceof GitHubAppError && err.status === 404 && !provided?.installationId) {
+      if (err instanceof GitHubAppError && err.status === 404) {
         await update((s) => (s.installationId === id ? { ...s, installationId: undefined } : s));
       }
       throw err;
@@ -431,7 +442,9 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     if (!c) return { source: 'none', ready: false };
     const out: AppStatus = { source: c.source, appId: c.appId, ready: false };
     try {
-      out.slug = await slugOf(c);
+      const info = await appInfo(c);
+      out.appId = info.id;
+      out.slug = info.slug;
       out.installUrl = installUrl(webUrl, out.slug);
       const id = await installationId(c, state);
       if (id) {
@@ -443,7 +456,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
         } catch (err) {
           // A remembered installation GitHub no longer has was removed: forget
           // it, as mint() does, so the status says to install it again.
-          if (err instanceof GitHubAppError && err.status === 404 && !provided?.installationId) {
+          if (err instanceof GitHubAppError && err.status === 404) {
             await update((s) => (s.installationId === id ? { ...s, installationId: undefined } : s));
             out.installationId = undefined;
             out.error = `the GitHub App is no longer installed on ${opts.owner}`;
@@ -642,7 +655,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
             400,
           );
         }
-        if (!provided?.installationId) await update((s) => ({ ...s, installationId: id }));
+        await update((s) => ({ ...s, installationId: id }));
         cached = null;
       } catch (err) {
         return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, 502);
@@ -659,8 +672,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   async function oauthClient(): Promise<{ clientId: string; clientSecret: string }> {
     if (!opts.userSignIn) throw new Error('user sign-in is off: pass userSignIn: true');
     if (provided) {
-      if (!provided.clientId || !provided.clientSecret) {
-        throw new Error('user sign-in needs the app\'s clientId and clientSecret in credentials');
+      if (!provided.clientSecret) {
+        throw new Error('user sign-in needs the app\'s clientSecret in credentials');
       }
       return { clientId: provided.clientId, clientSecret: provided.clientSecret };
     }

@@ -32,7 +32,7 @@ function setup(
 /** A secret store already holding this app state. */
 const withState = (state: StoredState) => memorySecretStore({ 'github-app': JSON.stringify(state) });
 
-const provided = { appId: '42', privateKey: keys.privateKey };
+const provided = { clientId: 'Iv23liFOREMAN', privateKey: keys.privateKey };
 const req = (path: string, init: RequestInit = {}) => new Request(`${PUBLIC}${path}`, init);
 
 describe('tokens from a provided app', () => {
@@ -67,14 +67,31 @@ describe('tokens from a provided app', () => {
     expect(await app.token()).toBe('ghs_user');
   });
 
-  test('uses a configured installation without looking it up', async () => {
+  test("signs the app's JWT with its client ID, as GitHub recommends", async () => {
     const { app, gh } = setup(
-      { 'POST /app/installations/5/access_tokens': tokenReply('ghs_five', T0 + HOUR) },
-      { credentials: { ...provided, installationId: 5 } },
+      {
+        'GET /orgs/astropods/installation': { body: { id: 9, account: { login: 'astropods' } } },
+        'POST /app/installations/9/access_tokens': tokenReply('ghs_one', T0 + HOUR),
+      },
+      { credentials: provided },
+    );
+    await app.token();
+    const payload = JSON.parse(Buffer.from(gh.calls[0]?.auth?.split('.')[1] ?? '', 'base64url').toString('utf8'));
+    expect(payload.iss).toBe('Iv23liFOREMAN');
+  });
+
+  test('looks the installation up once, then reuses it', async () => {
+    const { app, gh } = setup(
+      {
+        'GET /orgs/astropods/installation': { body: { id: 5, account: { login: 'astropods' } } },
+        'POST /app/installations/5/access_tokens': tokenReply('ghs_five', T0 + 60_000),
+      },
+      { credentials: provided },
     );
 
-    expect(await app.token()).toBe('ghs_five');
-    expect(gh.calls).toHaveLength(1);
+    await app.token();
+    await app.token();
+    expect(gh.calls.filter((c) => c.path === '/orgs/astropods/installation')).toHaveLength(1);
   });
 
   test('reuses a token until five minutes before it expires', async () => {
@@ -128,7 +145,7 @@ describe('tokens from a provided app', () => {
 
   test('refuses a mangled private key when created, not on first use', () => {
     expect(() =>
-      createGitHubApp({ owner: 'a', publicUrl: PUBLIC, authorize: () => true, credentials: { appId: '1', privateKey: 'nope' } }),
+      createGitHubApp({ owner: 'a', publicUrl: PUBLIC, authorize: () => true, credentials: { clientId: 'Iv1', privateKey: 'nope' } }),
     ).toThrow('not a PEM private key');
   });
 

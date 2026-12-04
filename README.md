@@ -4,9 +4,10 @@ limit and permissions.
 
 The SDK gets the app one of two ways:
 
-- **Bring your own.** Pass an existing app's ID and private key. Use this when the
-  app already exists, so a redeploy, a lost volume or a second environment never
-  creates another one.
+- **Bring your own.** Pass an existing app's client ID and private key. Use this
+  when the app already exists, so a redeploy, a lost volume or a second
+  environment never creates another one. The app ID, slug and installation are
+  looked up from those.
 - **Create it from a setup page.** The SDK serves a page that walks GitHub's
   [App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest):
   one click creates an app with the permissions you declare, and the credentials
@@ -32,11 +33,12 @@ const github = createGitHubApp({
   owner: 'my-org',
 
   // Bring your own app. Leave out to create one from the setup page.
-  credentials: process.env.GITHUB_APP_ID
+  credentials: process.env.GITHUB_APP_CLIENT_ID
     ? {
-        appId: process.env.GITHUB_APP_ID,
+        clientId: process.env.GITHUB_APP_CLIENT_ID,
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '',
-        installationId: Number(process.env.GITHUB_APP_INSTALLATION_ID) || undefined,
+        // Only for user sign-in.
+        clientSecret: process.env.GITHUB_APP_CLIENT_SECRET,
       }
     : undefined,
 
@@ -109,8 +111,11 @@ nothing is ever written to disk in the clear.
   before it expires. Concurrent callers share one request.
 - `installationToken()` returns the token with its expiry, to hand to another
   process that can't hold the private key.
-- The installation is taken from `credentials.installationId`, or the store, or
-  looked up on `owner` (as an organization, then a user) and remembered.
+- The installation is taken from the store, or looked up on `owner` (as an
+  organization, then a user) and remembered. An app installs once per account,
+  so the lookup always finds the right one.
+- The app's JWT is signed with its client ID, as GitHub recommends. Its app ID
+  and slug come from one `GET /app`.
 - A remembered installation GitHub no longer has is forgotten, so the next call
   looks again.
 - Before the app exists or is installed, `token()` throws `NotReadyError`, whose
@@ -173,7 +178,7 @@ try {
 - **The routes are `GET <basePath>/user/callback`** (GitHub's redirect) and
   **`POST <basePath>/user/confirm`** (the confirm page). A created app gets the
   callback registered. For a provided app, add it on the app's settings page and pass
-  `clientId` and `clientSecret` in `credentials`. `authorize` doesn't apply to
+  `clientSecret` in `credentials`. `authorize` doesn't apply to
   either, since people who sign in aren't setup admins. The signed, single-use
   state is the check on the callback. The confirm needs the same origin and a
   one-time token from the confirm page.

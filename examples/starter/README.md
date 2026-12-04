@@ -28,7 +28,7 @@ Everything is kept in `.data/secrets.json`, encrypted with `GITHUB_APP_STORE_KEY
 ## Things to try
 
 - **Personal account or organization.** `GITHUB_OWNER_TYPE=user` (the default here) creates the app on your own account, so you don't need an org owner. Set it to `organization` and `GITHUB_OWNER` to an org you own to test the org flow.
-- **Bring your own app.** Set `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` from the app's settings page. For sign-in, also set `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET`, and add `http://localhost:3000/github-app/user/callback` as a callback URL there.
+- **Bring your own app.** Set `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_PRIVATE_KEY` from the app's settings page. For sign-in, also set `GITHUB_APP_CLIENT_SECRET`, and add `http://localhost:3000/github-app/user/callback` as a callback URL there.
 - **A link works once.** Open `/signin`, copy the GitHub URL, and finish the sign-in. Then open the copied URL again. The second callback is refused.
 - **Uninstall.** Uninstall the app on GitHub and reload `/repos`. The SDK forgets the stale installation and points you back to the setup page.
 - **Refused requests.** `curl -X POST -H 'Origin: https://evil.example' http://localhost:3000/github-app/create` gets 403. Once an app exists, a second create gets 409.

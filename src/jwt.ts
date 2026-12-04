@@ -40,7 +40,8 @@ const b64url = (value: string | Buffer) => Buffer.from(value).toString('base64ur
 
 /** Signs the RS256 JWT GitHub expects from an app: issued by its app ID. */
 export function appJwt(
-  appId: string,
+  /** The app's client ID (GitHub recommends it) or its app ID. */
+  issuer: string,
   privateKey: string | KeyObject,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): string {
@@ -49,7 +50,7 @@ export function appJwt(
     JSON.stringify({
       iat: nowSeconds - CLOCK_SKEW_SECONDS,
       exp: nowSeconds + JWT_LIFETIME_SECONDS,
-      iss: appId,
+      iss: issuer,
     }),
   );
   const signer = createSign('RSA-SHA256');
