@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@astropods/github-appsdk": ["../../src/index.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}

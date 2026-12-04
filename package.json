@@ -13,6 +13,9 @@
       "import": "./dist/index.js"
     }
   },
+  "bin": {
+    "github-appsdk": "./dist/cli.js"
+  },
   "files": [
     "dist",
     "src",
@@ -21,7 +24,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p examples/starter"
   },
   "repository": {
     "type": "git",

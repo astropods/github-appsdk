@@ -9,7 +9,9 @@ import type { AppStatus } from './app.js';
 export type Page =
   | { kind: 'status'; status: AppStatus; owner: string; createPath: string; publicUrl: string }
   | { kind: 'redirect-form'; action: string; manifest: string }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; message: string }
+  | { kind: 'signed-in'; login: string }
+  | { kind: 'sign-in-error'; message: string };
 
 const escape = (value: string) =>
   value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -53,9 +55,15 @@ function statusBody(p: Extract<Page, { kind: 'status' }>): string {
 <p>The app${s.slug ? ` <code>${escape(s.slug)}</code>` : ''} is ${where}, but it is not installed on ${owner} yet. An owner of ${owner} has to install it.</p>
 ${install}${problem}`;
   }
+  const missing = Object.entries(s.permissions?.missing ?? {});
+  const drift = missing.length
+    ? `<p class="error">The installation lacks permissions this agent asks for: ${missing
+        .map(([name, level]) => `<code>${escape(name)}: ${escape(level)}</code>`)
+        .join(', ')}. Add them on the app's settings page, then accept the change on the installation.</p>`
+    : '';
   return `<h1>The GitHub App is ready</h1>
 <p>The app${s.slug ? ` <code>${escape(s.slug)}</code>` : ''} is ${where} and installed on ${owner}. GitHub changes made by this agent are signed by the app.</p>
-${s.installUrl ? `<p class="note">To change which repositories it can reach, open <a href="${escape(s.installUrl)}">its installation</a>.</p>` : ''}${problem}`;
+${drift}${s.installUrl ? `<p class="note">To change which repositories it can reach, open <a href="${escape(s.installUrl)}">its installation</a>.</p>` : ''}${problem}`;
 }
 
 export function page(p: Page): string {
@@ -74,5 +82,14 @@ export function page(p: Page): string {
       );
     case 'error':
       return shell('GitHub App', `<h1>GitHub App</h1><p class="error">${escape(p.message)}</p>`);
+    case 'signed-in':
+      return shell(
+        'Signed in to GitHub',
+        `<h1>Signed in to GitHub</h1>
+<p>You are signed in as <code>@${escape(p.login)}</code>. You can close this tab.</p>
+<p class="note">If that is not your account, sign out and send the request again.</p>`,
+      );
+    case 'sign-in-error':
+      return shell('GitHub sign-in', `<h1>GitHub sign-in</h1><p class="error">${escape(p.message)}</p>`);
   }
 }

@@ -1,9 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createVerify } from 'node:crypto';
-import { mkdtemp, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { appJwt, buildManifest, fileStore, normalizePrivateKey } from '../src';
+import { appJwt, buildManifest, normalizePrivateKey } from '../src';
 import { signState, verifyState } from '../src/state';
 import { keys } from './helpers';
 
@@ -76,26 +73,14 @@ describe('buildManifest', () => {
       public: false,
       default_permissions: { metadata: 'read', issues: 'write' },
       default_events: [],
-      hook_attributes: { active: false },
     });
+    // GitHub refuses an unreachable hook URL (e.g. localhost) even when inactive.
+    expect(m.hook_attributes).toBeUndefined();
   });
 
   test('needs a webhook URL when it subscribes to events', () => {
     expect(() => buildManifest({ name: 'x', permissions: {}, events: ['issues'] }, urls)).toThrow('webhookUrl');
     const m = buildManifest({ name: 'x', permissions: {}, events: ['issues'], webhookUrl: 'https://a.example/hook' }, urls);
     expect(m.hook_attributes).toEqual({ url: 'https://a.example/hook', active: true });
-  });
-});
-
-describe('fileStore', () => {
-  test('round-trips state in a file only its owner can read, and starts empty', async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'appsdk-'));
-    const file = path.join(dir, 'nested', 'github-app.json');
-    const store = fileStore(file);
-
-    expect(await store.load()).toEqual({});
-    await store.save({ installationId: 7, stateSecret: 'x' });
-    expect(await store.load()).toEqual({ installationId: 7, stateSecret: 'x' });
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
 });

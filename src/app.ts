@@ -9,18 +9,26 @@
 import {
   type Endpoints,
   GitHubAppError,
+  type GitHubUser,
   type InstallationToken,
+  type Permissions,
+  type UserTokenGrant,
   convertManifestCode,
   createInstallationToken,
+  exchangeUserCode,
   findInstallation,
   getApp,
+  getAuthenticatedUser,
   getInstallation,
+  refreshUserToken,
+  revokeUserToken,
 } from './github.js';
 import { appJwt, normalizePrivateKey } from './jwt.js';
 import { type ManifestOptions, type OwnerType, buildManifest, installUrl, manifestPostUrl } from './manifest.js';
 import { type Page, page } from './pages.js';
-import { newStateSecret, signState, verifyState } from './state.js';
-import { type CredentialStore, type StoredState, memoryStore } from './store.js';
+import { type SecretStore, memorySecretStore } from './secrets.js';
+import { newStateSecret, readState, signState, verifyState } from './state.js';
+import { type StoredState, stateStore } from './store.js';
 
 /** An app made beforehand, passed in as configuration. */
 export interface ProvidedCredentials {
@@ -29,6 +37,9 @@ export interface ProvidedCredentials {
   privateKey: string;
   /** Skips looking the installation up. */
   installationId?: number;
+  /** The app's OAuth client ID and secret. Needed only for user sign-in. */
+  clientId?: string;
+  clientSecret?: string;
 }
 
 export interface GitHubAppOptions {
@@ -38,8 +49,12 @@ export interface GitHubAppOptions {
   ownerType?: OwnerType;
   /** Use this app instead of creating one. The setup page then never offers to create one. */
   credentials?: ProvidedCredentials;
-  /** Where a created app's credentials, and the installation, are kept. In memory by default. */
-  store?: CredentialStore;
+  /**
+   * Where secrets are kept: a created app's credentials, the installation, and
+   * the tokens of people who signed in. In memory by default. Use
+   * `encryptedFileStore` to keep them across restarts, or your own `SecretStore`.
+   */
+  store?: SecretStore;
   /** What the setup page asks GitHub to create. Needed unless `credentials` is given. */
   manifest?: ManifestOptions;
   /**
@@ -51,6 +66,15 @@ export interface GitHubAppOptions {
   authorize: (req: Request) => boolean | Promise<boolean>;
   /** Path the setup page is served under. Default `/github-app`. */
   basePath?: string;
+  /**
+   * Let people sign in to GitHub through the app, so it can act as them with
+   * `users.token()`. Off by default. A created app gets the sign-in callback
+   * registered; a provided app needs it added on its settings page, and its
+   * `clientId` and `clientSecret` passed in.
+   */
+  userSignIn?: boolean;
+  /** Called after a person signs in, e.g. to tell them in chat. */
+  onUserSignIn?: (userKey: string, user: GitHubUser) => void | Promise<void>;
   /** Default https://api.github.com. */
   apiUrl?: string;
   /** Default https://github.com. */
@@ -71,8 +95,60 @@ export interface AppStatus {
   ready: boolean;
   /** Where an owner installs the app, when it exists. */
   installUrl?: string;
+  /** The app's permissions, once it is installed. */
+  permissions?: PermissionStatus;
   /** Why the status could not be fully read, e.g. GitHub was unreachable. */
   error?: string;
+}
+
+export interface PermissionStatus {
+  /** What the installation has accepted. This is what tokens get. */
+  granted: Permissions;
+  /**
+   * What the app asks for on GitHub now. It differs from `granted` while a
+   * change waits for an owner to accept it on the installation.
+   */
+  requested: Permissions;
+  /**
+   * What `manifest.permissions` asks for that the installation lacks or has
+   * at a lower level. The manifest only applies when the app is created, so
+   * this is how an app that has drifted from the code shows up.
+   */
+  missing: Permissions;
+}
+
+const LEVEL: Record<string, number> = { read: 1, write: 2, admin: 3 };
+
+/** What `wanted` asks for that `granted` lacks or has at a lower level. */
+export function missingPermissions(wanted: Permissions, granted: Permissions): Permissions {
+  const out: Permissions = {};
+  for (const [name, level] of Object.entries(wanted)) {
+    if ((LEVEL[granted[name] ?? ''] ?? 0) < (LEVEL[level] ?? 0)) out[name] = level;
+  }
+  return out;
+}
+
+/** A person who signed in through the app. */
+export interface SignedInUser extends GitHubUser {
+  /** When their token stops working unless renewed, in milliseconds since the epoch. */
+  expiresAt?: number;
+}
+
+/** People who sign in to GitHub through the app, each under a key the caller picks. */
+export interface GitHubAppUsers {
+  /**
+   * A link that signs this person in. It works once, for ten minutes. Send it
+   * only to that person, privately: whoever opens it decides which GitHub
+   * account `userKey` acts as. `publicUrl` is needed when the app's public URL
+   * is a function of the request.
+   */
+  signInUrl(userKey: string, publicUrl?: string): Promise<string>;
+  /** Their token, renewed when it is close to expiring. Throws SignInRequiredError when they have to sign in. */
+  token(userKey: string): Promise<string>;
+  /** Who they signed in as, or null. */
+  get(userKey: string): Promise<SignedInUser | null>;
+  /** Forgets their token and revokes it on GitHub. */
+  signOut(userKey: string): Promise<void>;
 }
 
 export interface GitHubApp {
@@ -86,7 +162,12 @@ export interface GitHubApp {
    * for any other path, so it can sit in front of an existing handler.
    */
   handle(req: Request): Promise<Response | null>;
+  /** User sign-in. Every call throws unless `userSignIn` is on. */
+  users: GitHubAppUsers;
 }
+
+/** Where GitHub sends a person back after they sign in, under `basePath`. */
+const USER_CALLBACK = '/user/callback';
 
 /** Tokens are renewed this long before they expire. */
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
@@ -95,6 +176,29 @@ export class NotReadyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'NotReadyError';
+  }
+}
+
+/** The person has not signed in, or their sign-in can no longer be renewed. Send them `users.signInUrl()`. */
+export class SignInRequiredError extends Error {
+  constructor(readonly userKey: string) {
+    super('this person needs to sign in to GitHub');
+    this.name = 'SignInRequiredError';
+  }
+}
+
+/** A sign-in link lasts this long. */
+const SIGN_IN_TTL_MS = 10 * 60 * 1000;
+
+/** What is kept for a person who signed in. */
+interface StoredUser extends UserTokenGrant, GitHubUser {}
+
+const userStoreKey = (userKey: string) => `user:${userKey}`;
+
+function checkUserKey(userKey: string): void {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
+  if (typeof userKey !== 'string' || !userKey || userKey.length > 256 || /[\u0000-\u001f]/.test(userKey)) {
+    throw new Error('a user key must be 1 to 256 printable characters');
   }
 }
 
@@ -107,10 +211,12 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   const webUrl = (opts.webUrl ?? 'https://github.com').replace(/\/+$/, '');
   const ep: Endpoints = {
     apiUrl: (opts.apiUrl ?? 'https://api.github.com').replace(/\/+$/, ''),
+    webUrl,
     fetch: opts.fetch ?? fetch,
   };
   const now = opts.now ?? Date.now;
-  const store = opts.store ?? memoryStore();
+  const secrets = opts.store ?? memorySecretStore();
+  const store = stateStore(secrets);
   const provided = opts.credentials
     ? { ...opts.credentials, privateKey: normalizePrivateKey(opts.credentials.privateKey) }
     : null;
@@ -198,6 +304,15 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       if (id) {
         out.installationId = id;
         out.ready = true;
+        const jwt = jwtFor(c);
+        const [inst, app] = await Promise.all([getInstallation(ep, jwt, id), getApp(ep, jwt)]);
+        const granted = inst.permissions ?? {};
+        const wanted = { metadata: 'read', ...(opts.manifest?.permissions ?? {}) };
+        out.permissions = {
+          granted,
+          requested: app.permissions ?? {},
+          missing: opts.manifest ? missingPermissions(wanted, granted) : {},
+        };
       }
     } catch (err) {
       out.error = err instanceof Error ? err.message : String(err);
@@ -224,7 +339,10 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Frame-Options': 'DENY',
-        'Referrer-Policy': 'no-referrer',
+        // Not no-referrer: under it a browser sends `Origin: null` on a form
+        // POST, even to the same site, and the create button's origin check
+        // would refuse it. same-origin still sends GitHub no referrer.
+        'Referrer-Policy': 'same-origin',
       },
     });
 
@@ -256,6 +374,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       homeUrl: base,
       redirectUrl: `${base}${basePath}/callback`,
       setupUrl: `${base}${basePath}/installed`,
+      callbackUrl: opts.userSignIn ? `${base}${basePath}${USER_CALLBACK}` : undefined,
     });
     return html({
       kind: 'redirect-form',
@@ -310,6 +429,133 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return redirect(`${publicUrl(req)}${basePath}`);
   }
 
+  // ---- User sign-in --------------------------------------------------------
+
+  /** Sign-in states already used, until they expire, so a link works once. */
+  const usedSignIns = new Map<string, number>();
+  /** Renewals in flight per person: GitHub retires a refresh token once it is used. */
+  const renewing = new Map<string, Promise<string>>();
+
+  async function oauthClient(): Promise<{ clientId: string; clientSecret: string }> {
+    if (!opts.userSignIn) throw new Error('user sign-in is off: pass userSignIn: true');
+    if (provided) {
+      if (!provided.clientId || !provided.clientSecret) {
+        throw new Error('user sign-in needs the app\'s clientId and clientSecret in credentials');
+      }
+      return { clientId: provided.clientId, clientSecret: provided.clientSecret };
+    }
+    const app = (await store.load()).app;
+    if (!app) throw new NotReadyError(`no GitHub App yet: open ${basePath} to create one`);
+    if (!app.clientId || !app.clientSecret) {
+      throw new Error('the GitHub App has no OAuth client ID and secret, so people cannot sign in through it');
+    }
+    return { clientId: app.clientId, clientSecret: app.clientSecret };
+  }
+
+  async function loadUser(userKey: string): Promise<StoredUser | null> {
+    const raw = await secrets.get(userStoreKey(userKey));
+    return raw ? (JSON.parse(raw) as StoredUser) : null;
+  }
+
+  const saveUser = (userKey: string, user: StoredUser) => secrets.set(userStoreKey(userKey), JSON.stringify(user));
+
+  async function signInUrl(userKey: string, base?: string): Promise<string> {
+    checkUserKey(userKey);
+    const client = await oauthClient();
+    const root = (base ?? (typeof opts.publicUrl === 'string' ? opts.publicUrl : '')).replace(/\/+$/, '');
+    if (!root) throw new Error('signInUrl needs the public URL, since publicUrl is a function of the request');
+    const state = signState(await stateSecret(), now(), { p: 'user', k: userKey }, SIGN_IN_TTL_MS);
+    const url = new URL(`${webUrl}/login/oauth/authorize`);
+    url.searchParams.set('client_id', client.clientId);
+    url.searchParams.set('redirect_uri', `${root}${basePath}${USER_CALLBACK}`);
+    url.searchParams.set('state', state);
+    // Ask which account, so a browser signed in as someone else doesn't pick for them.
+    url.searchParams.set('prompt', 'select_account');
+    return url.toString();
+  }
+
+  async function userCallback(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const fail = (message: string, status = 400) => html({ kind: 'sign-in-error', message }, status);
+    const secret = (await store.load()).stateSecret;
+    const claims = secret ? readState(secret, url.searchParams.get('state'), now()) : null;
+    if (!claims || claims.p !== 'user' || !claims.k) {
+      return fail('This sign-in link is not valid or has expired. Ask for a new one.');
+    }
+    for (const [n, e] of usedSignIns) if (e < now()) usedSignIns.delete(n);
+    if (usedSignIns.has(claims.n)) return fail('This sign-in link was already used. Ask for a new one.');
+    usedSignIns.set(claims.n, claims.e);
+
+    if (url.searchParams.get('error')) return fail('Sign-in was cancelled. Ask for a new link to try again.');
+    const code = url.searchParams.get('code');
+    if (!code) return fail('GitHub sent no code. Ask for a new link.');
+    try {
+      const client = await oauthClient();
+      const grant = await exchangeUserCode(ep, client, code, `${publicUrl(req)}${basePath}${USER_CALLBACK}`, now());
+      const who = await getAuthenticatedUser(ep, grant.token);
+      const previous = await loadUser(claims.k);
+      await saveUser(claims.k, { ...grant, ...who });
+      if (previous && previous.token !== grant.token) {
+        await revokeUserToken(ep, client, previous.token).catch(() => undefined);
+      }
+      await opts.onUserSignIn?.(claims.k, who);
+      return html({ kind: 'signed-in', login: who.login });
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err), 502);
+    }
+  }
+
+  async function renew(userKey: string, user: StoredUser): Promise<string> {
+    const client = await oauthClient();
+    let grant: UserTokenGrant;
+    try {
+      grant = await refreshUserToken(ep, client, user.refreshToken as string, now());
+    } catch (err) {
+      // The refresh token expired, was revoked, or was already used: they sign in again.
+      if (err instanceof GitHubAppError && err.code === 'bad_refresh_token') {
+        await secrets.delete(userStoreKey(userKey));
+        throw new SignInRequiredError(userKey);
+      }
+      throw err;
+    }
+    await saveUser(userKey, { ...user, ...grant });
+    return grant.token;
+  }
+
+  async function userToken(userKey: string): Promise<string> {
+    checkUserKey(userKey);
+    await oauthClient();
+    const user = await loadUser(userKey);
+    if (!user) throw new SignInRequiredError(userKey);
+    if (!user.expiresAt || user.expiresAt - REFRESH_MARGIN_MS > now()) return user.token;
+    if (!user.refreshToken || (user.refreshExpiresAt && user.refreshExpiresAt <= now())) {
+      await secrets.delete(userStoreKey(userKey));
+      throw new SignInRequiredError(userKey);
+    }
+    let pending = renewing.get(userKey);
+    if (!pending) {
+      pending = renew(userKey, user).finally(() => renewing.delete(userKey));
+      renewing.set(userKey, pending);
+    }
+    return pending;
+  }
+
+  async function getUser(userKey: string): Promise<SignedInUser | null> {
+    checkUserKey(userKey);
+    await oauthClient();
+    const user = await loadUser(userKey);
+    return user ? { login: user.login, id: user.id, expiresAt: user.expiresAt } : null;
+  }
+
+  async function signOut(userKey: string): Promise<void> {
+    checkUserKey(userKey);
+    const client = await oauthClient();
+    const user = await loadUser(userKey);
+    if (!user) return;
+    await secrets.delete(userStoreKey(userKey));
+    await revokeUserToken(ep, client, user.token).catch(() => undefined);
+  }
+
   async function handle(req: Request): Promise<Response | null> {
     const { pathname } = new URL(req.url);
     if (pathname !== basePath && !pathname.startsWith(`${basePath}/`)) return null;
@@ -318,8 +564,12 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       (route === '/' && req.method === 'GET') ||
       (route === '/create' && req.method === 'POST' && !provided) ||
       (route === '/callback' && req.method === 'GET' && !provided) ||
-      (route === '/installed' && req.method === 'GET');
+      (route === '/installed' && req.method === 'GET') ||
+      (route === USER_CALLBACK && req.method === 'GET' && !!opts.userSignIn);
     if (!known) return html({ kind: 'error', message: 'Not found.' }, 404);
+    // Anyone sent a sign-in link may finish it: the signed, single-use state is
+    // the check, and setup's `authorize` (often admins only) doesn't apply.
+    if (route === USER_CALLBACK) return userCallback(req);
     if (!(await opts.authorize(req))) {
       return html({ kind: 'error', message: 'You are not allowed to set up this GitHub App.' }, 403);
     }
@@ -334,5 +584,6 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     installationToken,
     status,
     handle,
+    users: { signInUrl, token: userToken, get: getUser, signOut },
   };
 }

@@ -28,7 +28,7 @@ No runtime dependencies. Needs `fetch` and `node:crypto` (Node 20+ or Bun).
 ## Use
 
 ```ts
-import { createGitHubApp, fileStore } from '@astropods/github-appsdk';
+import { createGitHubApp, encryptedFileStore } from '@astropods/github-appsdk';
 
 const github = createGitHubApp({
   owner: 'my-org',
@@ -48,8 +48,9 @@ const github = createGitHubApp({
     permissions: { issues: 'write', members: 'read' },
   },
 
-  // Keep a created app, and the installation, across restarts.
-  store: fileStore('/data/github-app.json'),
+  // Keep a created app, the installation and sign-ins across restarts,
+  // encrypted with a key you keep as a secret.
+  store: encryptedFileStore({ file: '/data/github-app.secrets', key: process.env.GITHUB_APP_STORE_KEY ?? '' }),
 
   publicUrl: process.env.ASTRO_EXTERNAL_AGENT_URL ?? 'http://localhost:8080',
 
@@ -81,6 +82,22 @@ const token = await github.token();
 
 With `credentials` given, only the status and installed routes exist.
 
+### Secrets
+
+Everything the SDK keeps is secret: a created app's private key and client
+secret, and the tokens of people who signed in. It goes to a `SecretStore`, and
+nothing is ever written to disk in the clear.
+
+- `memorySecretStore()` is the default. It's gone on restart.
+- `encryptedFileStore({ file, key })` keeps one file encrypted with AES-256-GCM,
+  written atomically with mode `0600`. The key is 32 random bytes in base64 that
+  you provide, from `npx @astropods/github-appsdk keygen` or
+  `openssl rand -base64 32`. Keep it as a secret, apart from the file. **Lose the
+  key and the file can't be read.** Delete it and set up again. One process
+  should own the file.
+- For a database or a vault, implement `SecretStore` (`get`, `set`, `delete`).
+  Your implementation is responsible for keeping values encrypted at rest.
+
 ### Tokens
 
 - `token()` returns an installation token for `owner`, cached until five minutes
@@ -97,6 +114,47 @@ With `credentials` given, only the status and installed routes exist.
 `status()` reports where the app came from (`provided`, `created` or `none`),
 its slug, the install link, and whether it's `ready`.
 
+### User sign-in
+
+With `userSignIn: true`, people can sign in to GitHub through the app, so it can
+act as them, for example to upload a file that only a person's token may upload.
+
+```ts
+const github = createGitHubApp({ ...options, userSignIn: true });
+
+try {
+  await uploadAs(await github.users.token(slackUserId));
+} catch (err) {
+  if (err instanceof SignInRequiredError) {
+    sendPrivately(slackUserId, await github.users.signInUrl(slackUserId));
+  }
+}
+```
+
+- **Each person is kept under a key you pick**, such as their chat user ID.
+- **`signInUrl(key)` is a link that works once, for ten minutes.** Whoever opens
+  it decides which GitHub account `key` acts as, so send it only to that person,
+  privately. GitHub asks them which account to use.
+- **`token(key)` returns their token.** It's renewed when it's close to
+  expiring, once for concurrent callers. When the sign-in can't be renewed it
+  throws `SignInRequiredError`.
+- **`get(key)`** says who they signed in as. **`signOut(key)`** forgets the
+  token and revokes it on GitHub.
+- **The callback is `GET <basePath>/user/callback`.** A created app gets it
+  registered. For a provided app, add it on the app's settings page and pass
+  `clientId` and `clientSecret` in `credentials`. `authorize` doesn't apply to
+  the callback, since people who sign in aren't setup admins. The signed,
+  single-use state is the check.
+- `onUserSignIn(key, user)` runs after a sign-in, for example to confirm it in chat.
+
+A person's token through the app can't do everything a personal access token
+can. GitHub's attachment upload (`uploads.github.com/user-attachments/assets`,
+the endpoint behind dragging an image into an issue) answers 404 to both a
+user token and an installation token from an app, whatever its permissions,
+and accepts personal tokens (`gho_`, `ghp_`, `github_pat_`). See
+[cli/cli#14309](https://github.com/cli/cli/issues/14309). To upload
+attachments, keep a personal access token for that one call.
+
 ## Security
 
 - **`authorize` guards setup.** Every setup route calls it, including GitHub's
@@ -111,9 +169,11 @@ its slug, the install link, and whether it's `ready`.
   so a click doesn't leave an orphaned app on GitHub.
 - **Only this app's installation on `owner` is kept.** The installed redirect is
   checked with the app's own JWT.
-- **The store holds the private key.** `fileStore` writes `0600` atomically.
-  Anyone who can read it can act as the app. Put it on a volume no other
-  component mounts.
+- **Secrets are encrypted at rest.** See [Secrets](#secrets). Anyone with both
+  the store and its key can act as the app and as everyone who signed in.
+- **A sign-in can't be forged or replayed.** Its `state` is signed, names the
+  person's key, works once and expires after ten minutes. A setup state is not
+  accepted as a sign-in state.
 
 ## Things to know
 
@@ -124,6 +184,13 @@ its slug, the install link, and whether it's `ready`.
 - **Some data is visible only to an app installed on the org.** For example,
   SAML identities are readable with `members: read` when SAML is configured on
   the organization, not the enterprise.
+
+## Example
+
+[`examples/starter`](examples/starter) is a small local server that walks the whole
+flow: create and install the app, call GitHub with installation tokens, sign in
+as yourself, and upload a file with your own token. Secrets go to an
+`encryptedFileStore`. Start there to see the SDK end to end.
 
 ## Develop
 
