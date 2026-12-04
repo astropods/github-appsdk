@@ -9,10 +9,12 @@
  *   /token       the installation token's expiry and a fingerprint (never the token)
  *   /signin      sign in to GitHub as yourself, through the app
  *   /me          who GitHub says you are, asked with your own token
- *   /signout     forget and revoke your sign-in
+ *   /signout     forget and revoke your sign-in (POST, from the button on /)
  *
- * The server listens on 127.0.0.1 only, so the setup page is open to anyone on
- * this machine and nobody else. Secrets are kept in .data/secrets.json,
+ * The server listens on 127.0.0.1 only, and answers only requests whose Host is
+ * localhost or 127.0.0.1 on its port, so the setup page is open to this machine
+ * and nobody else: a site that rebinds its own hostname to 127.0.0.1 can't read
+ * or drive it. Secrets are kept in .data/secrets.json,
  * encrypted with GITHUB_APP_STORE_KEY.
  */
 
@@ -65,8 +67,9 @@ const app = createGitHubApp({
   },
   store: encryptedFileStore({ file: process.env.GITHUB_APP_STATE_FILE || '.data/secrets.json', key: storeKey }),
   publicUrl: PUBLIC_URL,
-  // Safe only because the server is bound to loopback below. A deployed app
-  // must check who is asking here.
+  // NOT SAFE TO COPY. Everyone may set up this app only because the server
+  // below listens on loopback and refuses any Host but its own. A deployed app
+  // must check who is asking here, against a verified identity.
   authorize: () => true,
   userSignIn: true,
   onUserSignIn: (key, user) => console.log(`  ${key} signed in as @${user.login}`),
@@ -106,10 +109,16 @@ const gh = (token: string, path: string, init: RequestInit = {}) =>
     },
   });
 
+/** The only Host values this server answers to. Anything else is DNS rebinding or a mistake. */
+const OWN_HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
+
 Bun.serve({
   hostname: '127.0.0.1',
   port: PORT,
   async fetch(req) {
+    if (!OWN_HOSTS.has(req.headers.get('host') ?? '')) {
+      return new Response('This server answers only on localhost.', { status: 421 });
+    }
     const setup = await app.handle(req);
     if (setup) return setup;
 
@@ -130,8 +139,8 @@ Bun.serve({
   <li><a href="/token">Installation token expiry and fingerprint</a></li>
   <li><a href="/signin">Sign in to GitHub as yourself</a></li>
   <li><a href="/me">Who you signed in as</a></li>
-  <li><a href="/signout">Sign out</a></li>
-</ul>`);
+</ul>
+<form method="post" action="/signout"><button type="submit">Sign out</button></form>`);
         }
 
         case '/status':
@@ -167,9 +176,15 @@ Bun.serve({
           });
         }
 
-        case '/signout':
-          await app.users.signOut(ME);
+        case '/signout': {
+          // A POST from this server's own page only, so another site can't sign you out.
+          if (req.method !== 'POST' || req.headers.get('origin') !== PUBLIC_URL) {
+            return new Response('Sign out from the button on the home page.', { status: 405 });
+          }
+          const out = await app.users.signOut(ME);
+          if (!out.revoked) console.warn(`  sign-out could not revoke the token on GitHub: ${out.error}`);
           return Response.redirect('/', 303);
+        }
       }
     } catch (err) {
       return failure(err);

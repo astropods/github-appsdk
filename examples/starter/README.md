@@ -19,7 +19,7 @@ Open **http://localhost:3000**. Use `localhost` rather than `127.0.0.1`. GitHub 
 2. GitHub redirects back, and the setup page sends you on to install the app. Pick a repository or two.
 3. Go to **/status** to see the permissions the installation has (`granted`), what the app asks for on GitHub (`requested`), and anything the code asks for that it lacks (`missing`). Then go to **/repos** and **/token**. Both use the app's installation token. The token's fingerprint stays the same across reloads, because the SDK caches it.
 4. Go to **/signin**. GitHub asks which account to use, then sends you back to a page asking you to confirm linking that account to "the starter on this machine". Click **Link**. **/me** asks GitHub who you are with your own token, and shows when it expires.
-5. Go to **/signout**. It forgets your token and revokes it on GitHub.
+5. Click **Sign out** on the home page. It forgets your token and revokes it on GitHub.
 
 ## Where secrets go
 
