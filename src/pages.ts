@@ -4,6 +4,7 @@
  * Every value written into a page is escaped.
  */
 
+import { createHash } from 'node:crypto';
 import type { AppStatus } from './app.js';
 
 export type Page =
@@ -14,6 +15,26 @@ export type Page =
   | { kind: 'signed-in'; login: string; label?: string }
   | { kind: 'sign-in-cancelled' }
   | { kind: 'sign-in-error'; message: string };
+
+/** The pages' one script, which submits the manifest form. Allowed by hash in the CSP. */
+export const SUBMIT_SCRIPT = "document.getElementById('manifest').submit();";
+
+/**
+ * The pages' Content-Security-Policy: nothing loads from anywhere, the inline
+ * style and the one script (by hash) run, forms post only to this agent or to
+ * GitHub, and no site may frame them.
+ */
+export function contentSecurityPolicy(webUrl: string): string {
+  const script = createHash('sha256').update(SUBMIT_SCRIPT).digest('base64');
+  return [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    `script-src 'sha256-${script}'`,
+    `form-action 'self' ${new URL(webUrl).origin}`,
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+  ].join('; ');
+}
 
 const escape = (value: string) =>
   value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -80,7 +101,7 @@ export function page(p: Page): string {
 <input type="hidden" name="manifest" value="${escape(p.manifest)}">
 <noscript><button class="button" type="submit">Continue to GitHub</button></noscript>
 </form>
-<script>document.getElementById('manifest').submit();</script>`,
+<script>${SUBMIT_SCRIPT}</script>`,
       );
     case 'error':
       return shell('GitHub App', `<h1>GitHub App</h1><p class="error">${escape(p.message)}</p>`);
