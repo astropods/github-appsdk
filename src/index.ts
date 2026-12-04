@@ -8,6 +8,7 @@ export {
   type PermissionStatus,
   type ProvidedCredentials,
   SignInRequiredError,
+  UntrustedOriginError,
   type SignInUrlOptions,
   type SignOutResult,
   type SignedInUser,

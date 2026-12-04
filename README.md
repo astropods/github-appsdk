@@ -50,6 +50,8 @@ const github = createGitHubApp({
   // encrypted with a key you keep as a secret.
   store: encryptedFileStore({ file: '/data/github-app.secrets', key: process.env.GITHUB_APP_STORE_KEY ?? '' }),
 
+  // Where browsers reach this agent. A fixed string from configuration: see
+  // "The public URL" under Security before making it a function.
   publicUrl: process.env.ASTRO_EXTERNAL_AGENT_URL ?? 'http://localhost:8080',
 
   // Who may open the setup page. Required: the SDK has no opinion here.
@@ -176,6 +178,15 @@ try {
 
 ## Security
 
+- **The public URL decides where GitHub sends secrets.** Every link the SDK
+  hands GitHub is built on `publicUrl`. That includes the manifest's redirect,
+  where GitHub sends the one-time code that anyone holding can trade, with no
+  password, for the new app's private key. So `publicUrl` is best a fixed string
+  from configuration. As a function of the request it needs `allowedOrigins`,
+  and the SDK refuses any request whose public URL resolves elsewhere. Don't
+  build it from the Host or `X-Forwarded-*` headers unless a proxy in front
+  overwrites them: a client sets those, and a forged Host would otherwise point
+  GitHub's redirect at the attacker's site.
 - **`authorize` guards setup.** Every setup route calls it, including GitHub's
   redirects. Gate it on a verified identity, e.g. an email allowlist checked
   against your load balancer's signed identity header.

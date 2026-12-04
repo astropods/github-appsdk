@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { type GitHubAppOptions, NotReadyError, createGitHubApp, memorySecretStore } from '../src';
+import { type GitHubAppOptions, NotReadyError, UntrustedOriginError, createGitHubApp, memorySecretStore } from '../src';
 import { type StoredState, stateStore } from '../src/store';
 import { signState } from '../src/state';
 import { fakeGitHub, keys, tokenReply } from './helpers';
@@ -383,5 +383,43 @@ describe('the setup flow', () => {
 
     expect(body).not.toContain('<script>x</script>');
     expect(body).toContain('&#60;script&#62;');
+  });
+});
+
+describe('allowedOrigins', () => {
+  const fromHost = (req: Request) => new URL(req.url).origin;
+
+  test('a publicUrl function needs allowedOrigins, and they must be http(s) URLs', () => {
+    expect(() => setup({}, { manifest, publicUrl: fromHost })).toThrow(/needs allowedOrigins/);
+    expect(() => setup({}, { manifest, publicUrl: fromHost, allowedOrigins: ['not a url'] })).toThrow(/not a URL/);
+    expect(() => setup({}, { manifest, publicUrl: fromHost, allowedOrigins: ['ftp://x.example'] })).toThrow(
+      /http or https/,
+    );
+  });
+
+  test('a forged Host gets no manifest, so GitHub is never told to redirect there', async () => {
+    const { app } = setup({}, { manifest, publicUrl: fromHost, allowedOrigins: [PUBLIC] });
+    const forged = new Request('https://evil.example/github-app/create', {
+      method: 'POST',
+      headers: { origin: 'https://evil.example' },
+    });
+    const res = await app.handle(forged);
+    expect(res?.status).toBe(400);
+    expect(await res?.text()).not.toContain('evil.example/github-app/callback');
+
+    const real = await app.handle(req('/github-app/create', { method: 'POST', headers: { origin: PUBLIC } }));
+    expect(real?.status).toBe(200);
+  });
+
+  test('a string publicUrl is its own allowed origin', async () => {
+    const { app } = setup({}, { manifest });
+    const elsewhere = new Request('https://evil.example/github-app');
+    expect((await app.handle(elsewhere))?.status).toBe(200);
+    // A string publicUrl doesn't follow the request, so nothing is built on evil.example.
+    expect(await (await app.handle(elsewhere))?.text()).not.toContain('evil.example');
+  });
+
+  test('UntrustedOriginError names the origin', () => {
+    expect(new UntrustedOriginError('https://evil.example').message).toContain('https://evil.example');
   });
 });

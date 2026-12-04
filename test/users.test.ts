@@ -89,9 +89,13 @@ describe('signInUrl', () => {
   });
 
   test('needs the public URL when it is a function of the request', async () => {
-    const { app } = setup({}, { publicUrl: () => PUBLIC });
+    const { app } = setup({}, { publicUrl: () => PUBLIC, allowedOrigins: [PUBLIC] });
     await expect(app.users.signInUrl('U1')).rejects.toThrow(/needs the public URL/);
     expect(await app.users.signInUrl('U1', { publicUrl: PUBLIC })).toContain('redirect_uri=');
+    // Only an allowed origin: the link's redirect_uri is built on it.
+    await expect(app.users.signInUrl('U1', { publicUrl: 'https://evil.example' })).rejects.toThrow(
+      /not one of this agent's allowed origins/,
+    );
   });
 
   test('rejects empty, huge or control-character keys', async () => {
