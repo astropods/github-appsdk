@@ -59,10 +59,24 @@ export interface GitHubAppOptions {
   /** What the setup page asks GitHub to create. Needed unless `credentials` is given. */
   manifest?: ManifestOptions;
   /**
-   * The public URL a browser reaches this agent at, with no trailing slash. A
-   * function gets the request, for deployments whose URL is only known then.
+   * The public URL a browser reaches this agent at. Every link the SDK hands
+   * GitHub is built on it, including where GitHub sends the one-time code that
+   * hands over a new app's private key, so prefer a fixed string from
+   * configuration.
+   *
+   * A function gets the request, for deployments whose URL is only known
+   * then. It needs `allowedOrigins`. Never build it from the Host or
+   * X-Forwarded-* headers unless a proxy in front overwrites them: a client
+   * sets those.
    */
   publicUrl: string | ((req: Request) => string);
+  /**
+   * The only origins `publicUrl` may resolve to, e.g. `['https://agent.example']`.
+   * Required when `publicUrl` is a function. A request whose public URL
+   * resolves anywhere else is refused, so a forged Host can't point GitHub's
+   * redirects at another site. A string `publicUrl` is its own allowed origin.
+   */
+  allowedOrigins?: string[];
   /** Who may use the setup page. The SDK refuses every setup request this rejects. */
   authorize: (req: Request) => boolean | Promise<boolean>;
   /** Path the setup page is served under. Default `/github-app`. */
@@ -209,6 +223,36 @@ function sameSecret(a: string, b: string): boolean {
 /** Tokens are renewed this long before they expire. */
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
+/** A public URL resolved to an origin not in `allowedOrigins`. */
+export class UntrustedOriginError extends Error {
+  constructor(readonly origin: string) {
+    super(`${origin} is not one of this agent's allowed origins`);
+    this.name = 'UntrustedOriginError';
+  }
+}
+
+/** The allowed origins, normalized. A function publicUrl must come with them. */
+function allowedOriginsOf(opts: GitHubAppOptions): Set<string> {
+  const list = opts.allowedOrigins ?? (typeof opts.publicUrl === 'string' ? [opts.publicUrl] : []);
+  if (list.length === 0) {
+    throw new Error('createGitHubApp needs allowedOrigins when publicUrl is a function of the request');
+  }
+  const out = new Set<string>();
+  for (const entry of list) {
+    let url: URL;
+    try {
+      url = new URL(entry);
+    } catch {
+      throw new Error(`allowedOrigins: ${JSON.stringify(entry)} is not a URL`);
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      throw new Error(`allowedOrigins: ${url.origin} must be http or https`);
+    }
+    out.add(url.origin);
+  }
+  return out;
+}
+
 export class NotReadyError extends Error {
   constructor(message: string) {
     super(message);
@@ -246,6 +290,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   if (!opts.credentials && !opts.manifest) {
     throw new Error('createGitHubApp needs either credentials or a manifest');
   }
+  const allowed = allowedOriginsOf(opts);
   const ownerType = opts.ownerType ?? 'organization';
   const basePath = (opts.basePath ?? '/github-app').replace(/\/+$/, '');
   const webUrl = (opts.webUrl ?? 'https://github.com').replace(/\/+$/, '');
@@ -402,8 +447,21 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return state.stateSecret as string;
   }
 
+  /** The public URL for `req`, checked against the allowed origins. Throws UntrustedOriginError. */
   const publicUrl = (req: Request) =>
-    (typeof opts.publicUrl === 'function' ? opts.publicUrl(req) : opts.publicUrl).replace(/\/+$/, '');
+    trusted(typeof opts.publicUrl === 'function' ? opts.publicUrl(req) : opts.publicUrl);
+
+  function trusted(url: string): string {
+    const base = url.replace(/\/+$/, '');
+    let origin: string;
+    try {
+      origin = new URL(base).origin;
+    } catch {
+      throw new UntrustedOriginError(base);
+    }
+    if (!allowed.has(origin)) throw new UntrustedOriginError(origin);
+    return base;
+  }
 
   const redirect = (to: string) => new Response(null, { status: 303, headers: { Location: to } });
   const html = (p: Page, status = 200) =>
@@ -566,8 +624,9 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     checkUserKey(userKey);
     const label = options.label?.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) || undefined;
     const client = await oauthClient();
-    const root = (options.publicUrl ?? (typeof opts.publicUrl === 'string' ? opts.publicUrl : '')).replace(/\/+$/, '');
-    if (!root) throw new Error('signInUrl needs the public URL, since publicUrl is a function of the request');
+    const given = options.publicUrl ?? (typeof opts.publicUrl === 'string' ? opts.publicUrl : '');
+    if (!given) throw new Error('signInUrl needs the public URL, since publicUrl is a function of the request');
+    const root = trusted(given);
     const secret = await stateSecret();
     const state = signState(secret, now(), { p: 'user' }, SIGN_IN_TTL_MS);
     const claims = readState(secret, state, now()) as StatePayload;
@@ -779,6 +838,15 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       (route === USER_CALLBACK && req.method === 'GET' && !!opts.userSignIn) ||
       (route === USER_CONFIRM && req.method === 'POST' && !!opts.userSignIn);
     if (!known) return html({ kind: 'error', message: 'Not found.' }, 404);
+    // Refuse before anything is built on a public URL this agent doesn't serve.
+    try {
+      publicUrl(req);
+    } catch (err) {
+      if (err instanceof UntrustedOriginError) {
+        return html({ kind: 'error', message: 'This agent is not served at this address.' }, 400);
+      }
+      throw err;
+    }
     // Anyone sent a sign-in link may finish it: the signed, single-use state is
     // the check, and setup's `authorize` (often admins only) doesn't apply.
     if (route === USER_CALLBACK) return userCallback(req);
