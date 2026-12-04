@@ -8,8 +8,7 @@
  *   /repos       repositories the installation can see, with an installation token
  *   /token       the installation token's expiry and a fingerprint (never the token)
  *   /signin      sign in to GitHub as yourself, through the app
- *   /me          who you signed in as, and your token's fingerprint
- *   /upload      upload a file to GitHub's user-attachments as you
+ *   /me          who GitHub says you are, asked with your own token
  *   /signout     forget and revoke your sign-in
  *
  * The server listens on 127.0.0.1 only, so the setup page is open to anyone on
@@ -62,8 +61,7 @@ const app = createGitHubApp({
   manifest: {
     name: process.env.GITHUB_APP_NAME || `appsdk-starter-${owner}`,
     description: 'Local test app for @astropods/github-appsdk.',
-    // Issues write, as foreman has: the upload test attaches a file as an issue would.
-    permissions: { issues: 'write' },
+    permissions: { issues: 'read' },
   },
   store: encryptedFileStore({ file: process.env.GITHUB_APP_STATE_FILE || '.data/secrets.json', key: storeKey }),
   publicUrl: PUBLIC_URL,
@@ -108,34 +106,6 @@ const gh = (token: string, path: string, init: RequestInit = {}) =>
     },
   });
 
-/** The same upload foreman makes for an issue attachment, here with your sign-in. */
-async function upload(file: File, repo: string): Promise<Response> {
-  const token = await app.users.token(ME);
-  const repoRes = await gh(token, `/repos/${repo}`);
-  if (!repoRes.ok) {
-    return Response.json({ error: `reading ${repo} as you: GitHub answered ${repoRes.status}` }, { status: 502 });
-  }
-  const { id } = (await repoRes.json()) as { id: number };
-  const url = new URL('https://uploads.github.com/user-attachments/assets');
-  url.searchParams.set('name', file.name || 'upload.bin');
-  url.searchParams.set('content_type', file.type || 'application/octet-stream');
-  url.searchParams.set('repository_id', String(id));
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      accept: 'application/json',
-      'content-type': file.type || 'application/octet-stream',
-    },
-    body: new Uint8Array(await file.arrayBuffer()),
-  });
-  const text = await res.text();
-  return Response.json(
-    { uploaded: res.ok, status: res.status, response: text.slice(0, 1000) },
-    { status: res.ok ? 200 : 502 },
-  );
-}
-
 Bun.serve({
   hostname: '127.0.0.1',
   port: PORT,
@@ -160,7 +130,6 @@ Bun.serve({
   <li><a href="/token">Installation token expiry and fingerprint</a></li>
   <li><a href="/signin">Sign in to GitHub as yourself</a></li>
   <li><a href="/me">Who you signed in as</a></li>
-  <li><a href="/upload">Upload a file as you</a></li>
   <li><a href="/signout">Sign out</a></li>
 </ul>`);
         }
@@ -184,34 +153,18 @@ Bun.serve({
           return Response.redirect(await app.users.signInUrl(ME), 303);
 
         case '/me': {
-          const me = await app.users.get(ME);
-          if (!me) throw new SignInRequiredError(ME);
           const token = await app.users.token(ME);
+          const res = await gh(token, '/user');
+          if (!res.ok) return Response.json({ error: `GitHub answered ${res.status}` }, { status: 502 });
+          const you = (await res.json()) as { login: string; id: number; name: string | null };
+          const me = await app.users.get(ME);
           return Response.json({
-            login: me.login,
-            id: me.id,
-            expiresAt: me.expiresAt ? new Date(me.expiresAt).toISOString() : null,
+            login: you.login,
+            id: you.id,
+            name: you.name,
+            expiresAt: me?.expiresAt ? new Date(me.expiresAt).toISOString() : null,
             fingerprint: fingerprint(token),
           });
-        }
-
-        case '/upload': {
-          if (req.method === 'POST') {
-            const form = await req.formData();
-            const file = form.get('file');
-            const repo = String(form.get('repo') ?? '').trim();
-            if (!(file instanceof File) || !repo) {
-              return Response.json({ error: 'pick a file and a repository' }, { status: 400 });
-            }
-            return await upload(file, repo);
-          }
-          return html(`<h1>Upload as you</h1>
-<p>Uploads to GitHub's user-attachments store with your sign-in token, the way foreman attaches a screenshot to an issue. Nothing is posted to an issue.</p>
-<form method="post" enctype="multipart/form-data">
-  <p><label>Repository <input name="repo" value="${esc(process.env.GITHUB_REPO ?? '')}" placeholder="owner/name" required></label></p>
-  <p><input type="file" name="file" required></p>
-  <p><button type="submit">Upload</button></p>
-</form>`);
         }
 
         case '/signout':

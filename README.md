@@ -117,13 +117,13 @@ its slug, the install link, and whether it's `ready`.
 ### User sign-in
 
 With `userSignIn: true`, people can sign in to GitHub through the app, so it can
-act as them, for example to upload a file that only a person's token may upload.
+act as them, for example to comment as the person who asked.
 
 ```ts
 const github = createGitHubApp({ ...options, userSignIn: true });
 
 try {
-  await uploadAs(await github.users.token(slackUserId));
+  await commentAs(await github.users.token(slackUserId));
 } catch (err) {
   if (err instanceof SignInRequiredError) {
     sendPrivately(slackUserId, await github.users.signInUrl(slackUserId));
@@ -146,14 +146,6 @@ try {
   the callback, since people who sign in aren't setup admins. The signed,
   single-use state is the check.
 - `onUserSignIn(key, user)` runs after a sign-in, for example to confirm it in chat.
-
-A person's token through the app can't do everything a personal access token
-can. GitHub's attachment upload (`uploads.github.com/user-attachments/assets`,
-the endpoint behind dragging an image into an issue) answers 404 to both a
-user token and an installation token from an app, whatever its permissions,
-and accepts personal tokens (`gho_`, `ghp_`, `github_pat_`). See
-[cli/cli#14309](https://github.com/cli/cli/issues/14309). To upload
-attachments, keep a personal access token for that one call.
 
 ## Security
 
@@ -189,7 +181,7 @@ attachments, keep a personal access token for that one call.
 
 [`examples/starter`](examples/starter) is a small local server that walks the whole
 flow: create and install the app, call GitHub with installation tokens, sign in
-as yourself, and upload a file with your own token. Secrets go to an
+as yourself, and call GitHub as you. Secrets go to an
 `encryptedFileStore`. Start there to see the SDK end to end.
 
 ## Develop
