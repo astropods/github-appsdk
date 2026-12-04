@@ -6,6 +6,7 @@
  * the account, by hand, and `token()` then mints installation tokens.
  */
 
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   type Endpoints,
   GitHubAppError,
@@ -138,15 +139,25 @@ export interface SignedInUser extends GitHubUser {
   expiresAt?: number;
 }
 
+export interface SignInUrlOptions {
+  /**
+   * Who the link is for, as the person should recognize it, e.g.
+   * `Slack user @alice`. The confirm page shows it. Never put in the URL.
+   */
+  label?: string;
+  /** Needed when the app's `publicUrl` is a function of the request. */
+  publicUrl?: string;
+}
+
 /** People who sign in to GitHub through the app, each under a key the caller picks. */
 export interface GitHubAppUsers {
   /**
    * A link that signs this person in. It works once, for ten minutes. Send it
-   * only to that person, privately: whoever opens it decides which GitHub
-   * account `userKey` acts as. `publicUrl` is needed when the app's public URL
-   * is a function of the request.
+   * only to that person, privately. After GitHub sign-in, the page asks
+   * whoever opened it to confirm linking their GitHub account to `label`, so
+   * someone sent a forwarded link can see whose it is and refuse.
    */
-  signInUrl(userKey: string, publicUrl?: string): Promise<string>;
+  signInUrl(userKey: string, options?: SignInUrlOptions): Promise<string>;
   /** Their token, renewed when it is close to expiring. Throws SignInRequiredError when they have to sign in. */
   token(userKey: string): Promise<string>;
   /** Who they signed in as, or null. */
@@ -172,6 +183,15 @@ export interface GitHubApp {
 
 /** Where GitHub sends a person back after they sign in, under `basePath`. */
 const USER_CALLBACK = '/user/callback';
+/** Where the confirm page posts, under `basePath`. */
+const USER_CONFIRM = '/user/confirm';
+
+/** Compares two secrets in constant time. */
+function sameSecret(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
 
 /** Tokens are renewed this long before they expire. */
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
@@ -332,9 +352,24 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       const id = await installationId(c, state);
       if (id) {
         out.installationId = id;
-        out.ready = true;
         const jwt = jwtFor(c);
-        const [inst, app] = await Promise.all([getInstallation(ep, jwt, id), getApp(ep, jwt)]);
+        let inst: Awaited<ReturnType<typeof getInstallation>>;
+        try {
+          inst = await getInstallation(ep, jwt, id);
+        } catch (err) {
+          // A remembered installation GitHub no longer has was removed: forget
+          // it, as mint() does, so the status says to install it again.
+          if (err instanceof GitHubAppError && err.status === 404 && !provided?.installationId) {
+            await update((s) => (s.installationId === id ? { ...s, installationId: undefined } : s));
+            out.installationId = undefined;
+            out.error = `the GitHub App is no longer installed on ${opts.owner}`;
+            return out;
+          }
+          throw err;
+        }
+        // Ready only once GitHub confirms the installation, not just because an ID is known.
+        out.ready = true;
+        const app = await getApp(ep, jwt);
         const granted = inst.permissions ?? {};
         const wanted = { metadata: 'read', ...(opts.manifest?.permissions ?? {}) };
         out.permissions = {
@@ -488,7 +523,16 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
    * it never shows in a URL. A link is taken out when used, so it works once,
    * across restarts too.
    */
-  type PendingSignIns = Record<string, { k: string; e: number }>;
+  interface PendingSignIn {
+    /** The caller's key for the person, and the label shown on the confirm page. */
+    k: string;
+    label?: string;
+    e: number;
+    /** After GitHub sign-in: the grant waiting for confirmation, and the confirm page's token. */
+    grant?: StoredUser;
+    c?: string;
+  }
+  type PendingSignIns = Record<string, PendingSignIn>;
   async function editSignIns<T>(fn: (pending: PendingSignIns) => T): Promise<T> {
     return serialize(async () => {
       const raw = await secrets.get(SIGN_INS_KEY);
@@ -505,16 +549,17 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     });
   }
 
-  async function signInUrl(userKey: string, base?: string): Promise<string> {
+  async function signInUrl(userKey: string, options: SignInUrlOptions = {}): Promise<string> {
     checkUserKey(userKey);
+    const label = options.label?.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) || undefined;
     const client = await oauthClient();
-    const root = (base ?? (typeof opts.publicUrl === 'string' ? opts.publicUrl : '')).replace(/\/+$/, '');
+    const root = (options.publicUrl ?? (typeof opts.publicUrl === 'string' ? opts.publicUrl : '')).replace(/\/+$/, '');
     if (!root) throw new Error('signInUrl needs the public URL, since publicUrl is a function of the request');
     const secret = await stateSecret();
     const state = signState(secret, now(), { p: 'user' }, SIGN_IN_TTL_MS);
     const claims = readState(secret, state, now()) as StatePayload;
     await editSignIns((pending) => {
-      pending[claims.n] = { k: userKey, e: claims.e };
+      pending[claims.n] = { k: userKey, e: claims.e, ...(label ? { label } : {}) };
     });
     const url = new URL(`${webUrl}/login/oauth/authorize`);
     url.searchParams.set('client_id', client.clientId);
@@ -525,46 +570,106 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return url.toString();
   }
 
+  const signInFail = (message: string, status = 400) => html({ kind: 'sign-in-error', message }, status);
+
+  /**
+   * GitHub's redirect after sign-in. It trades the code for a token and asks
+   * whoever is in the browser to confirm linking that GitHub account to the
+   * link's label. Nothing is saved until they do.
+   */
   async function userCallback(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    const fail = (message: string, status = 400) => html({ kind: 'sign-in-error', message }, status);
+    const fail = signInFail;
     const secret = (await store.load()).stateSecret;
     const claims = secret ? readState(secret, url.searchParams.get('state'), now()) : null;
     if (!claims || claims.p !== 'user') {
       return fail('This sign-in link is not valid or has expired. Ask for a new one.');
     }
-    const userKey = await editSignIns((pending) => {
-      const entry = pending[claims.n];
-      delete pending[claims.n];
-      return entry?.k;
+    // Claim the link: one that already has a grant waiting has been used.
+    const entry = await editSignIns((pending) => {
+      const found = pending[claims.n];
+      if (!found || found.grant) return null;
+      if (url.searchParams.get('error') || !url.searchParams.get('code')) delete pending[claims.n];
+      return found;
     });
-    if (!userKey) return fail('This sign-in link was already used. Ask for a new one.');
-
+    if (!entry) return fail('This sign-in link was already used. Ask for a new one.');
     if (url.searchParams.get('error')) return fail('Sign-in was cancelled. Ask for a new link to try again.');
-    const code = url.searchParams.get('code');
-    if (!code) return fail('GitHub sent no code. Ask for a new link.');
+    const code = url.searchParams.get('code') as string;
+
+    let client: { clientId: string; clientSecret: string };
+    let held: StoredUser;
     try {
-      const client = await oauthClient();
+      client = await oauthClient();
       const grant = await exchangeUserCode(ep, client, code, `${publicUrl(req)}${basePath}${USER_CALLBACK}`, now());
-      const who = await getAuthenticatedUser(ep, grant.token);
-      const previous = await serialize(async () => {
-        const before = await loadUser(userKey);
-        await saveUser(userKey, { ...grant, ...who });
-        return before;
-      });
-      if (previous && previous.token !== grant.token) {
-        await revokeUserToken(ep, client, previous.token).catch(() => undefined);
-      }
-      // The sign-in is saved whatever the hook does, so its failure isn't shown as one.
-      try {
-        await opts.onUserSignIn?.(userKey, who);
-      } catch {
-        // The hook handles and reports its own errors.
-      }
-      return html({ kind: 'signed-in', login: who.login });
+      held = { ...grant, ...(await getAuthenticatedUser(ep, grant.token)) };
     } catch (err) {
+      await editSignIns((pending) => {
+        delete pending[claims.n];
+      });
       return fail(err instanceof Error ? err.message : String(err), 502);
     }
+    const confirmToken = randomBytes(24).toString('base64url');
+    const kept = await editSignIns((pending) => {
+      const current = pending[claims.n];
+      if (!current || current.grant) return false;
+      pending[claims.n] = { ...current, grant: held, c: confirmToken, e: now() + SIGN_IN_TTL_MS };
+      return true;
+    });
+    if (!kept) {
+      await revokeUserToken(ep, client, held.token).catch(() => undefined);
+      return fail('This sign-in link was already used. Ask for a new one.');
+    }
+    return html({
+      kind: 'confirm-sign-in',
+      login: held.login,
+      label: entry.label,
+      action: `${basePath}${USER_CONFIRM}`,
+      nonce: claims.n,
+      token: confirmToken,
+    });
+  }
+
+  /** The confirm page's answer: link the GitHub account, or don't. */
+  async function userConfirm(req: Request): Promise<Response> {
+    if (!sameOrigin(req)) return signInFail('Confirm the sign-in from its own page.', 403);
+    let form: FormData;
+    try {
+      form = await req.formData();
+    } catch {
+      return signInFail('This confirmation is not valid. Ask for a new link.');
+    }
+    const nonce = String(form.get('n') ?? '');
+    const token = String(form.get('c') ?? '');
+    const confirmed = form.get('decision') === 'link';
+    const entry = await editSignIns((pending) => {
+      const found = pending[nonce];
+      if (!found?.grant || !found.c || !sameSecret(found.c, token)) return null;
+      delete pending[nonce];
+      return found;
+    });
+    if (!entry?.grant) return signInFail('This confirmation is not valid or has expired. Ask for a new link.');
+    const client = await oauthClient();
+    const held = entry.grant;
+    if (!confirmed) {
+      await revokeUserToken(ep, client, held.token).catch(() => undefined);
+      return html({ kind: 'sign-in-cancelled' });
+    }
+    const userKey = entry.k;
+    const previous = await serialize(async () => {
+      const before = await loadUser(userKey);
+      await saveUser(userKey, held);
+      return before;
+    });
+    if (previous && previous.token !== held.token) {
+      await revokeUserToken(ep, client, previous.token).catch(() => undefined);
+    }
+    // The sign-in is saved whatever the hook does, so its failure isn't shown as one.
+    try {
+      await opts.onUserSignIn?.(userKey, { login: held.login, id: held.id });
+    } catch {
+      // The hook handles and reports its own errors.
+    }
+    return html({ kind: 'signed-in', login: held.login, label: entry.label });
   }
 
   /** Forgets `userKey`'s sign-in, but only if it is still `seen`: a newer one is kept. */
@@ -651,11 +756,13 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       (route === '/create' && req.method === 'POST' && !provided) ||
       (route === '/callback' && req.method === 'GET' && !provided) ||
       (route === '/installed' && req.method === 'GET') ||
-      (route === USER_CALLBACK && req.method === 'GET' && !!opts.userSignIn);
+      (route === USER_CALLBACK && req.method === 'GET' && !!opts.userSignIn) ||
+      (route === USER_CONFIRM && req.method === 'POST' && !!opts.userSignIn);
     if (!known) return html({ kind: 'error', message: 'Not found.' }, 404);
     // Anyone sent a sign-in link may finish it: the signed, single-use state is
     // the check, and setup's `authorize` (often admins only) doesn't apply.
     if (route === USER_CALLBACK) return userCallback(req);
+    if (route === USER_CONFIRM) return userConfirm(req);
     if (!(await opts.authorize(req))) {
       return html({ kind: 'error', message: 'You are not allowed to set up this GitHub App.' }, 403);
     }

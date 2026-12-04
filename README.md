@@ -112,7 +112,10 @@ nothing is ever written to disk in the clear.
   message says where to go.
 
 `status()` reports where the app came from (`provided`, `created` or `none`),
-its slug, the install link, and whether it's `ready`.
+its slug, the install link, whether it's `ready`, and its `permissions`. It's
+`ready` only once GitHub confirms the installation. An installation GitHub no
+longer has is forgotten, and the status says to install the app again. If
+GitHub can't be reached, `ready` is false and `error` says why.
 
 ### User sign-in
 
@@ -126,27 +129,40 @@ try {
   await commentAs(await github.users.token(slackUserId));
 } catch (err) {
   if (err instanceof SignInRequiredError) {
-    sendPrivately(slackUserId, await github.users.signInUrl(slackUserId));
+    const link = await github.users.signInUrl(slackUserId, { label: `Slack user @${handle}` });
+    sendPrivately(slackUserId, link);
   }
 }
 ```
 
 - **Each person is kept under a key you pick**, such as their chat user ID.
-- **`signInUrl(key)` is a link that works once, for ten minutes.** Whoever opens
-  it decides which GitHub account `key` acts as, so send it only to that person,
-  privately. GitHub asks them which account to use. The key isn't in the link:
-  it's kept in the store under the link's nonce, and taken out when the link is
-  used, so a link works once across restarts too.
+- **`signInUrl(key, { label })` is a link that works once, for ten minutes.**
+  Send it only to that person, privately. GitHub asks which account to use.
+  Neither the key nor the label is in the link: both are kept in the store
+  under the link's nonce, and taken out when it's used, so a link works once
+  across restarts too.
+- **Nothing is linked until the person confirms.** After GitHub sign-in, a page
+  asks them to link GitHub `@login` to the link's `label`, with a Confirm and a
+  Cancel button. That covers the forwarded link: if Mallory sends Alice her
+  link, Alice sees it would link her GitHub account to "Slack user @mallory"
+  and can cancel. Cancel revokes the token. Give every link a `label` the
+  person will recognize. Without one, the page can only say "the account that
+  asked for this link".
+- **Whoever confirms decides which GitHub account `key` acts as.** A label and
+  the confirm step make a forwarded link visible to the person who opens it,
+  but they can't stop someone who confirms anyway. Send links privately.
 - **`token(key)` returns their token.** It's renewed when it's close to
   expiring, once for concurrent callers. When the sign-in can't be renewed it
   throws `SignInRequiredError`.
 - **`get(key)`** says who they signed in as. **`signOut(key)`** forgets the
   token and revokes it on GitHub.
-- **The callback is `GET <basePath>/user/callback`.** A created app gets it
-  registered. For a provided app, add it on the app's settings page and pass
+- **The routes are `GET <basePath>/user/callback`** (GitHub's redirect) and
+  **`POST <basePath>/user/confirm`** (the confirm page). A created app gets the
+  callback registered. For a provided app, add it on the app's settings page and pass
   `clientId` and `clientSecret` in `credentials`. `authorize` doesn't apply to
-  the callback, since people who sign in aren't setup admins. The signed,
-  single-use state is the check.
+  either, since people who sign in aren't setup admins. The signed, single-use
+  state is the check on the callback. The confirm needs the same origin and a
+  one-time token from the confirm page.
 - `onUserSignIn(key, user)` runs after a sign-in, for example to confirm it in
   chat. The sign-in is already saved, so an error it throws is ignored: handle
   and report your own.

@@ -10,7 +10,9 @@ export type Page =
   | { kind: 'status'; status: AppStatus; owner: string; createPath: string; publicUrl: string }
   | { kind: 'redirect-form'; action: string; manifest: string }
   | { kind: 'error'; message: string }
-  | { kind: 'signed-in'; login: string }
+  | { kind: 'confirm-sign-in'; login: string; label?: string; action: string; nonce: string; token: string }
+  | { kind: 'signed-in'; login: string; label?: string }
+  | { kind: 'sign-in-cancelled' }
   | { kind: 'sign-in-error'; message: string };
 
 const escape = (value: string) =>
@@ -82,12 +84,31 @@ export function page(p: Page): string {
       );
     case 'error':
       return shell('GitHub App', `<h1>GitHub App</h1><p class="error">${escape(p.message)}</p>`);
+    case 'confirm-sign-in': {
+      const whose = p.label ? `<strong>${escape(p.label)}</strong>` : 'the account that asked for this link';
+      return shell(
+        'Link your GitHub account?',
+        `<h1>Link your GitHub account?</h1>
+<p>This links GitHub <code>@${escape(p.login)}</code> to ${whose}. It will then be able to act on GitHub as you.</p>
+<p class="note">Only continue if that is you. If someone sent you this link, cancel.</p>
+<form method="post" action="${escape(p.action)}">
+<input type="hidden" name="n" value="${escape(p.nonce)}">
+<input type="hidden" name="c" value="${escape(p.token)}">
+<button class="button" type="submit" name="decision" value="link">Link @${escape(p.login)}</button>
+<button type="submit" name="decision" value="cancel">Cancel</button>
+</form>`,
+      );
+    }
     case 'signed-in':
       return shell(
         'Signed in to GitHub',
         `<h1>Signed in to GitHub</h1>
-<p>You are signed in as <code>@${escape(p.login)}</code>. You can close this tab.</p>
-<p class="note">If that is not your account, sign out and send the request again.</p>`,
+<p>GitHub <code>@${escape(p.login)}</code> is linked${p.label ? ` to <strong>${escape(p.label)}</strong>` : ''}. You can close this tab.</p>`,
+      );
+    case 'sign-in-cancelled':
+      return shell(
+        'Nothing was linked',
+        '<h1>Nothing was linked</h1><p>Your GitHub account was not linked, and the sign-in was revoked. You can close this tab.</p>',
       );
     case 'sign-in-error':
       return shell('GitHub sign-in', `<h1>GitHub sign-in</h1><p class="error">${escape(p.message)}</p>`);

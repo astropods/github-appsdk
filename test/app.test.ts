@@ -163,11 +163,45 @@ describe('status', () => {
       {
         'GET /app': { body: { id: 42, slug: 'foreman-bot' } },
         'GET /orgs/astropods/installation': { body: { id: 9 } },
+        'GET /app/installations/9': { body: { id: 9, account: { login: 'astropods' } } },
       },
       { credentials: provided },
     );
 
-    expect(await app.status()).toMatchObject({ source: 'provided', ready: true, installationId: 9 });
+    const s = await app.status();
+    expect(s).toMatchObject({ source: 'provided', ready: true, installationId: 9 });
+    expect(s.error).toBeUndefined();
+  });
+
+  test('an uninstalled app is not ready, and its remembered installation is forgotten', async () => {
+    const { app, store } = setup(
+      {
+        'GET /app': { body: { id: 42, slug: 'foreman-bot' } },
+        'GET /app/installations/9': { status: 404, body: { message: 'Not Found' } },
+      },
+      { credentials: provided, store: withState({ installationId: 9 }) },
+    );
+
+    const s = await app.status();
+    expect(s.ready).toBe(false);
+    expect(s.installationId).toBeUndefined();
+    expect(s.error).toContain('no longer installed');
+    expect((await store.load()).installationId).toBeUndefined();
+  });
+
+  test('is not ready when GitHub cannot confirm the installation', async () => {
+    const { app, store } = setup(
+      {
+        'GET /app': { body: { id: 42, slug: 'foreman-bot' } },
+        'GET /app/installations/9': { status: 503, body: { message: 'unavailable' } },
+      },
+      { credentials: provided, store: withState({ installationId: 9 }) },
+    );
+
+    const s = await app.status();
+    expect(s).toMatchObject({ ready: false, error: expect.stringContaining('HTTP 503') });
+    // An outage is not an uninstall: the installation is kept.
+    expect((await store.load()).installationId).toBe(9);
   });
 
   test("reports the installation's permissions, and what the manifest asks for that it lacks", async () => {

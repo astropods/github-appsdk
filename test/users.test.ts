@@ -40,6 +40,31 @@ const stateOf = (url: string) => new URL(url).searchParams.get('state') ?? '';
 const callback = (state: string, extra = 'code=c0de') =>
   new Request(`${PUBLIC}/github-app/user/callback?${extra}&state=${encodeURIComponent(state)}`);
 
+/** The confirm page's hidden fields. */
+async function confirmFields(res: Response | null): Promise<{ n: string; c: string }> {
+  const html = (await res?.text()) ?? '';
+  const field = (name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(html)?.[1] ?? '';
+  return { n: field('n'), c: field('c') };
+}
+
+const confirm = (fields: { n: string; c: string }, decision = 'link', origin = PUBLIC) =>
+  new Request(`${PUBLIC}/github-app/user/confirm`, {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ ...fields, decision }).toString(),
+  });
+
+type App = ReturnType<typeof createGitHubApp>;
+
+/** Follows a sign-in link through GitHub's callback and the confirm page. */
+async function completeSignIn(app: App, url: string, decision = 'link') {
+  const page = await app.handle(callback(stateOf(url)));
+  return app.handle(confirm(await confirmFields(page), decision));
+}
+
+const signIn = async (app: App, key: string, label?: string) =>
+  completeSignIn(app, await app.users.signInUrl(key, label ? { label } : {}));
+
 describe('signInUrl', () => {
   test("points at GitHub's authorize page with this app's client and callback", async () => {
     const { app } = setup({});
@@ -66,7 +91,7 @@ describe('signInUrl', () => {
   test('needs the public URL when it is a function of the request', async () => {
     const { app } = setup({}, { publicUrl: () => PUBLIC });
     await expect(app.users.signInUrl('U1')).rejects.toThrow(/needs the public URL/);
-    expect(await app.users.signInUrl('U1', PUBLIC)).toContain('redirect_uri=');
+    expect(await app.users.signInUrl('U1', { publicUrl: PUBLIC })).toContain('redirect_uri=');
   });
 
   test('rejects empty, huge or control-character keys', async () => {
@@ -78,10 +103,16 @@ describe('signInUrl', () => {
 });
 
 describe('the sign-in callback', () => {
-  test('stores the token under the key, reports who signed in, and skips authorize', async () => {
+  test('stores the token under the key once confirmed, reports who signed in, and skips authorize', async () => {
     const { app, gh, secrets, signedIn } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
-    const res = await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    const page = await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    expect(page?.status).toBe(200);
+    const fields = await confirmFields(page);
+    // Nothing is linked until the person confirms.
+    expect(await app.users.get('U123')).toBeNull();
+    expect(signedIn).toEqual([]);
 
+    const res = await app.handle(confirm(fields));
     expect(res?.status).toBe(200);
     expect(await res?.text()).toContain('@octocat');
     expect(signedIn).toEqual(['U123=octocat']);
@@ -149,8 +180,8 @@ describe('the sign-in callback', () => {
       'POST /login/oauth/access_token': () => grant(`ghu_${++n}`),
       'DELETE /applications/Iv1.abc/token': { status: 204, body: {} },
     });
-    await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
-    await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    await signIn(app, 'U123');
+    await signIn(app, 'U123');
     expect(await app.users.token('U123')).toBe('ghu_2');
     expect(gh.calls.find((c) => c.method === 'DELETE')?.body).toEqual({ access_token: 'ghu_1' });
   });
@@ -164,7 +195,7 @@ describe('the sign-in callback', () => {
 describe('users.token', () => {
   async function signedIn(routes: Parameters<typeof fakeGitHub>[0] = {}) {
     const s = setup({ 'POST /login/oauth/access_token': grant('ghu_one'), ...routes });
-    await s.app.handle(callback(stateOf(await s.app.users.signInUrl('U123'))));
+    await signIn(s.app, 'U123');
     return s;
   }
 
@@ -273,7 +304,7 @@ describe('sign-in under concurrency, restarts and failures', () => {
   async function signedInAt(expiresSoon: boolean) {
     const secrets = created();
     const s = setup({ 'POST /login/oauth/access_token': grant('ghu_one') }, { store: secrets });
-    await s.app.handle(callback(stateOf(await s.app.users.signInUrl('U123'))));
+    await signIn(s.app, 'U123');
     return { secrets, later: expiresSoon ? T0 + 8 * HOUR - 60_000 : T0 };
   }
 
@@ -349,7 +380,7 @@ describe('sign-in under concurrency, restarts and failures', () => {
 
     const renewing = app.users.token('U123');
     await Bun.sleep(5);
-    await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    await signIn(app, 'U123');
     held.release();
 
     expect(await renewing).toBe('ghu_new_account');
@@ -362,7 +393,7 @@ describe('sign-in under concurrency, restarts and failures', () => {
     const secrets = memorySecretStore({ 'github-app': JSON.stringify({ app: app0 }) });
     const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_x') }, { store: secrets });
     const urls = await Promise.all(['U1', 'U2', 'U3'].map((k) => app.users.signInUrl(k)));
-    for (const url of urls) expect((await app.handle(callback(stateOf(url))))?.status).toBe(200);
+    for (const url of urls) expect((await completeSignIn(app, url))?.status).toBe(200);
     for (const k of ['U1', 'U2', 'U3']) expect(await app.users.get(k)).not.toBeNull();
   });
 
@@ -375,7 +406,7 @@ describe('sign-in under concurrency, restarts and failures', () => {
         },
       },
     );
-    const res = await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    const res = await signIn(app, 'U123');
     expect(res?.status).toBe(200);
     expect(await res?.text()).not.toContain('internal detail');
     expect(await app.users.token('U123')).toBe('ghu_one');
@@ -395,5 +426,50 @@ describe('sign-in under concurrency, restarts and failures', () => {
     expect((await first.app.handle(callback(state)))?.status).toBe(200);
     const restarted = setup({ 'POST /login/oauth/access_token': grant('ghu_two') }, { store: secrets });
     expect((await restarted.app.handle(callback(state)))?.status).toBe(400);
+  });
+});
+
+describe('the confirm step', () => {
+  test('names the GitHub account and who the link is for, and keeps the label out of the URL', async () => {
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const url = await app.users.signInUrl('U0MALLORY', { label: 'Slack user @mallory' });
+    expect(decodeURIComponent(url)).not.toContain('mallory');
+    const html = (await (await app.handle(callback(stateOf(url))))?.text()) ?? '';
+    expect(html).toContain('@octocat');
+    expect(html).toContain('Slack user @mallory');
+    expect(html).toContain('If someone sent you this link, cancel');
+  });
+
+  test('cancel links nothing and revokes the token', async () => {
+    const { app, gh, signedIn } = setup({
+      'POST /login/oauth/access_token': grant('ghu_one'),
+      'DELETE /applications/Iv1.abc/token': { status: 204, body: {} },
+    });
+    const res = await completeSignIn(app, await app.users.signInUrl('U0MALLORY'), 'cancel');
+    expect(res?.status).toBe(200);
+    expect(await res?.text()).toContain('Nothing was linked');
+    expect(await app.users.get('U0MALLORY')).toBeNull();
+    expect(signedIn).toEqual([]);
+    expect(gh.calls.find((c) => c.method === 'DELETE')?.body).toEqual({ access_token: 'ghu_one' });
+  });
+
+  test('refuses a wrong token, another origin, and a second confirm', async () => {
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const fields = await confirmFields(await app.handle(callback(stateOf(await app.users.signInUrl('U123')))));
+
+    expect((await app.handle(confirm({ ...fields, c: 'guessed' })))?.status).toBe(400);
+    expect((await app.handle(confirm(fields, 'link', 'https://evil.example')))?.status).toBe(403);
+    expect(await app.users.get('U123')).toBeNull();
+
+    expect((await app.handle(confirm(fields)))?.status).toBe(200);
+    expect((await app.handle(confirm(fields)))?.status).toBe(400);
+  });
+
+  test('a confirm left too long expires, and links nothing', async () => {
+    const { app, tick } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const fields = await confirmFields(await app.handle(callback(stateOf(await app.users.signInUrl('U123')))));
+    tick(10 * 60 * 1000 + 1);
+    expect((await app.handle(confirm(fields)))?.status).toBe(400);
+    expect(await app.users.get('U123')).toBeNull();
   });
 });

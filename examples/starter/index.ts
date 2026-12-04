@@ -150,7 +150,7 @@ Bun.serve({
         }
 
         case '/signin':
-          return Response.redirect(await app.users.signInUrl(ME), 303);
+          return Response.redirect(await app.users.signInUrl(ME, { label: 'the starter on this machine' }), 303);
 
         case '/me': {
           const token = await app.users.token(ME);

@@ -8,6 +8,7 @@ export {
   type PermissionStatus,
   type ProvidedCredentials,
   SignInRequiredError,
+  type SignInUrlOptions,
   type SignedInUser,
   createGitHubApp,
   missingPermissions,
