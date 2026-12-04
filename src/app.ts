@@ -338,8 +338,20 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   let cached: InstallationToken | null = null;
   let minting: Promise<InstallationToken> | null = null;
-  /** A provided app's ID and slug, from GET /app, read once. */
-  let providedApp: Promise<{ id: number; slug: string }> | null = null;
+  /** GET /app, read once and reused, except by status(), which reads it fresh. */
+  let appRead: Promise<Awaited<ReturnType<typeof getApp>>> | null = null;
+
+  /** GET /app, from the cache unless `fresh`. A failed read isn't cached, so the next call tries again. */
+  function readApp(c: Creds, fresh = false): Promise<Awaited<ReturnType<typeof getApp>>> {
+    if (fresh || !appRead) {
+      const read = getApp(ep, jwtFor(c));
+      appRead = read;
+      read.catch(() => {
+        if (appRead === read) appRead = null;
+      });
+    }
+    return appRead;
+  }
 
   interface Creds {
     /** What signs the app's JWT: the client ID, or the app ID for an app stored without one. */
@@ -384,11 +396,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   /** The app's ID and slug: stored for a created app, looked up once for a provided one. */
   async function appInfo(c: Creds): Promise<{ id: string; slug: string }> {
     if (c.appId && c.slug) return { id: c.appId, slug: c.slug };
-    providedApp ??= getApp(ep, jwtFor(c)).catch((err) => {
-      providedApp = null;
-      throw err;
-    });
-    const app = await providedApp;
+    const app = await readApp(c);
     return { id: String(app.id), slug: app.slug };
   }
 
@@ -442,9 +450,12 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     if (!c) return { source: 'none', ready: false };
     const out: AppStatus = { source: c.source, appId: c.appId, ready: false };
     try {
-      const info = await appInfo(c);
-      out.appId = info.id;
-      out.slug = info.slug;
+      // One fresh GET /app: the permissions the app asks for can change when
+      // it's edited, and spotting that drift is the point of status(). It also
+      // refreshes the cache everything else reads.
+      const app = await readApp(c, true);
+      out.appId = c.appId ?? String(app.id);
+      out.slug = c.slug ?? app.slug;
       out.installUrl = installUrl(webUrl, out.slug);
       const id = await installationId(c, state);
       if (id) {
@@ -466,7 +477,6 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
         }
         // Ready only once GitHub confirms the installation, not just because an ID is known.
         out.ready = true;
-        const app = await getApp(ep, jwt);
         const granted = inst.permissions ?? {};
         const wanted = { metadata: 'read', ...(opts.manifest?.permissions ?? {}) };
         out.permissions = {
