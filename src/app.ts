@@ -676,6 +676,8 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     e: number;
     /** The PKCE verifier, so only the link that started a sign-in can redeem its code. */
     v: string;
+    /** Set by the first callback to arrive, so a second (a double load, a retry) is turned away. */
+    claimed?: boolean;
     /** After GitHub sign-in: the grant waiting for confirmation, and the confirm page's token. */
     grant?: StoredUser;
     c?: string;
@@ -758,11 +760,14 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     if (!claims || claims.p !== 'user') {
       return fail('This sign-in link is not valid or has expired. Ask for a new one.');
     }
-    // Claim the link: one that already has a grant waiting has been used.
+    // Claim the link. Only the first callback to arrive gets it: a second one,
+    // from a double load or a retry, is told it was used and leaves the first
+    // to finish, instead of failing its spent code and cancelling both.
     const entry = await editSignIns((pending) => {
       const found = pending[claims.n];
-      if (!found || found.grant) return null;
+      if (!found || found.grant || found.claimed) return null;
       if (url.searchParams.get('error') || !url.searchParams.get('code')) delete pending[claims.n];
+      else pending[claims.n] = { ...found, claimed: true };
       return found;
     });
     if (!entry) return fail('This sign-in link was already used. Ask for a new one.');
@@ -776,8 +781,10 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       const grant = await exchangeUserCode(ep, client, code, `${base}${basePath}${USER_CALLBACK}`, entry.v, now());
       held = { ...grant, ...(await getAuthenticatedUser(ep, grant.token)) };
     } catch (err) {
+      // This callback holds the claim, so only it removes the entry, and only
+      // while no grant is waiting in it.
       await editSignIns((pending) => {
-        delete pending[claims.n];
+        if (!pending[claims.n]?.grant) delete pending[claims.n];
       });
       return fail(err instanceof Error ? err.message : String(err), 502);
     }
