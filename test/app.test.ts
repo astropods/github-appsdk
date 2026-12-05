@@ -1,5 +1,12 @@
-import { describe, expect, test } from 'bun:test';
-import { type GitHubAppOptions, NotReadyError, createGitHubApp, memorySecretStore } from '../src';
+import { describe, expect, spyOn, test } from 'bun:test';
+import {
+  type GitHubAppOptions,
+  MANIFEST_FIELD,
+  NotReadyError,
+  createGitHubApp,
+  escapeHtml,
+  memorySecretStore,
+} from '../src';
 import { type StoredState, stateStore } from '../src/store';
 import { signState } from '../src/state';
 import { fakeGitHub, keys, tokenReply } from './helpers';
@@ -513,7 +520,7 @@ describe('basePath', () => {
 });
 
 describe('page headers', () => {
-  test('send nosniff and a CSP that allows only the pages own script, and forms to GitHub', async () => {
+  test('send nosniff and a CSP that allows no script, and forms to GitHub', async () => {
     const { app } = setup({}, { manifest });
     const res = await app.handle(req('/github-app/create', { method: 'POST' }));
     expect(res?.headers.get('x-content-type-options')).toBe('nosniff');
@@ -521,10 +528,151 @@ describe('page headers', () => {
     expect(csp).toContain("default-src 'none'");
     expect(csp).toContain("frame-ancestors 'none'");
     expect(csp).toContain("form-action 'self' https://github.com");
-    // The script on the page is the one the CSP's hash allows.
-    const { createHash } = await import('node:crypto');
-    const script = /<script>([^<]+)<\/script>/.exec((await res?.text()) ?? '')?.[1] ?? '';
-    expect(csp).toContain(`'sha256-${createHash('sha256').update(script).digest('base64')}'`);
+    expect(/script-src ([^;]+)/.exec(csp)?.[1]).toBe("'none'");
+  });
+
+  test('the manifest page posts the manifest with a button, and runs no script', async () => {
+    const { app } = setup({}, { manifest });
+    const html = (await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text()) ?? '';
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('<noscript');
+    const form = /<form method="post" action="https:\/\/github\.com\/[^"]+">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? '';
+    expect(form).toContain(`<input type="hidden" name="${MANIFEST_FIELD}"`);
+    expect(form).toContain('<button class="button" type="submit">Continue to GitHub</button>');
+  });
+});
+
+describe('renderPage', () => {
+  test('renders every page in the host layout, with the status it is sent with', async () => {
+    const seen: string[] = [];
+    const { app } = setup(
+      {},
+      {
+        manifest,
+        authorize: (r) => new URL(r.url).searchParams.has('admin'),
+        renderPage: (page, status) => {
+          seen.push(`${page.kind} ${status}`);
+          return `<p>host ${page.kind}</p>`;
+        },
+      },
+    );
+    const home = await app.handle(req('/github-app?admin'));
+    expect(home?.status).toBe(200);
+    expect(await home?.text()).toBe('<p>host status</p>');
+    const refused = await app.handle(req('/github-app'));
+    expect(refused?.status).toBe(403);
+    expect(await refused?.text()).toBe('<p>host error</p>');
+    expect(seen).toEqual(['status 200', 'error 403']);
+  });
+
+  test('tells the renderer the request, and that only a request authorize passed is authorized', async () => {
+    const seen: { kind: string; status: number; url: string; authorized: boolean }[] = [];
+    const { app } = setup(
+      {},
+      {
+        manifest,
+        authorize: (r) => new URL(r.url).searchParams.has('admin'),
+        renderPage: (page, status, { request, authorized }) => {
+          seen.push({ kind: page.kind, status, url: new URL(request.url).search, authorized });
+          return undefined;
+        },
+      },
+    );
+    await app.handle(req('/github-app?admin'));
+    await app.handle(req('/github-app'));
+    await app.handle(req('/github-app/nowhere?admin'));
+    expect(seen).toEqual([
+      { kind: 'status', status: 200, url: '?admin', authorized: true },
+      { kind: 'error', status: 403, url: '', authorized: false },
+      { kind: 'error', status: 404, url: '?admin', authorized: false },
+    ]);
+  });
+
+  test('keeps the SDK headers, the CSP among them, on a host page', async () => {
+    const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
+    const res = await app.handle(req('/github-app'));
+    expect(res?.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    expect(res?.headers.get('cache-control')).toBe('no-store');
+    expect(res?.headers.get('x-frame-options')).toBe('DENY');
+    expect(res?.headers.get('content-security-policy')).toContain("form-action 'self' https://github.com");
+  });
+
+  test('undefined keeps the SDK page', async () => {
+    const { app } = setup({}, { manifest, renderPage: () => undefined });
+    expect(await (await app.handle(req('/github-app')))?.text()).toContain('Create the GitHub App');
+  });
+
+  test('a renderer that throws gets the SDK page, with the same status and headers, and the error is logged', async () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { app } = setup(
+        {},
+        {
+          manifest,
+          authorize: () => false,
+          renderPage: () => {
+            throw new Error('layout broke');
+          },
+        },
+      );
+      const res = await app.handle(req('/github-app'));
+      expect(res?.status).toBe(403);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      expect(res?.headers.get('cache-control')).toBe('no-store');
+      expect(await res?.text()).toContain('You are not allowed to set up this GitHub App.');
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(String(logged.mock.calls[0]?.[1])).toContain('layout broke');
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test('a renderer that returns a non-string, such as a promise, gets the SDK page, and the error is logged', async () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { app } = setup(
+        {},
+        {
+          manifest,
+          renderPage: (async () => '<p>host</p>') as any,
+        },
+      );
+      const res = await app.handle(req('/github-app'));
+      expect(res?.status).toBe(200);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = (await res?.text()) ?? '';
+      expect(html).toContain('Create the GitHub App');
+      expect(html).not.toContain('[object Promise]');
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(String(logged.mock.calls[0]?.[1])).toContain('renderPage returned object, not a string');
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test('a host-rendered page still gets the CSP that allows no script', async () => {
+    const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
+    const csp = (await app.handle(req('/github-app')))?.headers.get('content-security-policy') ?? '';
+    expect(/script-src ([^;]+)/.exec(csp)?.[1]).toBe("'none'");
+  });
+
+  test('a host manifest form built from the page and the exported names posts the manifest', async () => {
+    const { app } = setup(
+      {},
+      {
+        manifest,
+        renderPage: (p) =>
+          p.kind === 'redirect-form'
+            ? `<form method="post" action="${escapeHtml(p.action)}"><input type="hidden" name="${MANIFEST_FIELD}" value="${escapeHtml(p.manifest)}"><button type="submit">Continue to GitHub</button></form>`
+            : undefined,
+      },
+    );
+    const html = (await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text()) ?? '';
+    expect(html).toContain('<form method="post" action="https://github.com/');
+    expect(html).toContain('<button type="submit">Continue to GitHub</button></form>');
+    const value = new RegExp(`name="${MANIFEST_FIELD}" value="([^"]+)"`).exec(html)?.[1] ?? '';
+    const decoded = value.replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
+    expect(JSON.parse(decoded).name).toBe('foreman');
   });
 });
 

@@ -1,10 +1,9 @@
 /**
- * The setup pages. Plain HTML with no script except the one that submits the
- * manifest, because GitHub's manifest flow needs a real browser form POST.
- * Every value written into a page is escaped.
+ * The setup pages. Plain HTML with no script: GitHub's manifest flow needs a
+ * real browser form POST, which the person sends with a button. Every value
+ * written into a page is escaped.
  */
 
-import { createHash } from 'node:crypto';
 import type { AppStatus } from './app.js';
 
 export type Page =
@@ -16,27 +15,42 @@ export type Page =
   | { kind: 'sign-in-cancelled' }
   | { kind: 'sign-in-error'; message: string };
 
-/** The pages' one script, which submits the manifest form. Allowed by hash in the CSP. */
-export const SUBMIT_SCRIPT = "document.getElementById('manifest').submit();";
+/** The name of the `redirect-form` page's hidden input, whose value is `page.manifest`. */
+export const MANIFEST_FIELD = 'manifest';
 
 /**
- * The pages' Content-Security-Policy: nothing loads from anywhere, the inline
- * style and the one script (by hash) run, forms post only to this agent or to
- * GitHub, and no site may frame them.
+ * The field names the `confirm-sign-in` form posts, and the confirm route reads:
+ * hidden `nonce` and `token` inputs holding `page.nonce` and `page.token`, and
+ * a `decision` on each submit button.
+ */
+export const CONFIRM_FIELDS = { nonce: 'n', token: 'c', decision: 'decision' } as const;
+
+/** The values of the confirm form's `decision`: only `link` links the account. */
+export const CONFIRM_DECISIONS = { link: 'link', cancel: 'cancel' } as const;
+
+/**
+ * The pages' Content-Security-Policy: nothing loads from anywhere, only the
+ * inline style applies, no script runs, forms post only to this agent or to
+ * GitHub, and no site may frame them. `default-src 'none'` already blocks
+ * scripts; `script-src 'none'` says so outright.
  */
 export function contentSecurityPolicy(webUrl: string): string {
-  const script = createHash('sha256').update(SUBMIT_SCRIPT).digest('base64');
   return [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
-    `script-src 'sha256-${script}'`,
+    "script-src 'none'",
     `form-action 'self' ${new URL(webUrl).origin}`,
     "frame-ancestors 'none'",
     "base-uri 'none'",
   ].join('; ');
 }
 
-const escape = (value: string) =>
+/**
+ * Escapes a value for HTML text or a quoted attribute, as the SDK's own pages
+ * do. Exported as `escapeHtml`, so a host that forgets the import gets an error
+ * rather than the global `escape`.
+ */
+export const escape = (value: string): string =>
   value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const shell = (title: string, body: string) => `<!doctype html>
@@ -49,7 +63,8 @@ const shell = (title: string, body: string) => `<!doctype html>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; color: #1f2328; }
   h1 { font-size: 1.4rem; }
   code { background: #f6f8fa; padding: 0 .25rem; border-radius: 4px; }
-  .button { display: inline-block; background: #1f883d; color: #fff; border: 0; border-radius: 6px; padding: .5rem 1rem; font: inherit; cursor: pointer; text-decoration: none; }
+  .button { display: inline-block; background: #1f883d; color: #fff; border: 1px solid transparent; border-radius: 6px; padding: .5rem 1rem; font: inherit; line-height: 1.5; cursor: pointer; text-decoration: none; }
+  .button.secondary { background: #f6f8fa; color: #1f2328; border-color: #d1d9e0; }
   .note { color: #59636e; }
   .error { color: #d1242f; }
 </style>
@@ -95,13 +110,13 @@ export function page(p: Page): string {
       return shell('GitHub App', statusBody(p));
     case 'redirect-form':
       return shell(
-        'Creating the GitHub App',
-        `<p>Taking you to GitHub to create the app.</p>
-<form id="manifest" method="post" action="${escape(p.action)}">
-<input type="hidden" name="manifest" value="${escape(p.manifest)}">
-<noscript><button class="button" type="submit">Continue to GitHub</button></noscript>
-</form>
-<script>${SUBMIT_SCRIPT}</script>`,
+        'Create the GitHub App',
+        `<h1>Create the GitHub App</h1>
+<p>GitHub shows you the app before creating it. Check its name and permissions there, then create it.</p>
+<form method="post" action="${escape(p.action)}">
+<input type="hidden" name="${MANIFEST_FIELD}" value="${escape(p.manifest)}">
+<button class="button" type="submit">Continue to GitHub</button>
+</form>`,
       );
     case 'error':
       return shell('GitHub App', `<h1>GitHub App</h1><p class="error">${escape(p.message)}</p>`);
@@ -113,10 +128,10 @@ export function page(p: Page): string {
 <p>This links GitHub <code>@${escape(p.login)}</code> to ${whose}. It will then be able to act on GitHub as you.</p>
 <p class="note">Only continue if that is you. If someone sent you this link, cancel.</p>
 <form method="post" action="${escape(p.action)}">
-<input type="hidden" name="n" value="${escape(p.nonce)}">
-<input type="hidden" name="c" value="${escape(p.token)}">
-<button class="button" type="submit" name="decision" value="link">Link @${escape(p.login)}</button>
-<button type="submit" name="decision" value="cancel">Cancel</button>
+<input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escape(p.nonce)}">
+<input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escape(p.token)}">
+<button class="button" type="submit" name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.link}">Link @${escape(p.login)}</button>
+<button class="button secondary" type="submit" name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.cancel}">Cancel</button>
 </form>`,
       );
     }

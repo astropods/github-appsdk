@@ -5,6 +5,7 @@ export {
   type GitHubAppOptions,
   type GitHubAppUsers,
   NotReadyError,
+  type PageContext,
   type PermissionStatus,
   type ProvidedCredentials,
   SignInRequiredError,
@@ -17,6 +18,13 @@ export {
 export { GitHubAppError, type GitHubUser, type InstallationToken } from './github.js';
 export { appJwt, normalizePrivateKey } from './jwt.js';
 export { type ManifestOptions, type OwnerType, type Permission, buildManifest } from './manifest.js';
+export {
+  CONFIRM_DECISIONS,
+  CONFIRM_FIELDS,
+  MANIFEST_FIELD,
+  type Page,
+  escape as escapeHtml,
+} from './pages.js';
 export {
   type EncryptedFileStoreOptions,
   type SecretStore,

@@ -26,7 +26,7 @@ import {
 } from './github.js';
 import { appJwt, normalizePrivateKey } from './jwt.js';
 import { type ManifestOptions, type OwnerType, buildManifest, installUrl, manifestPostUrl } from './manifest.js';
-import { type Page, contentSecurityPolicy, page } from './pages.js';
+import { CONFIRM_DECISIONS, CONFIRM_FIELDS, type Page, contentSecurityPolicy, page } from './pages.js';
 import { type SecretStore, memorySecretStore } from './secrets.js';
 import { STATE_TTL_MS, type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
 import { type StoredState, stateStore } from './store.js';
@@ -87,12 +87,49 @@ export interface GitHubAppOptions {
    * as a failed sign-in: handle and report your own errors.
    */
   onUserSignIn?: (userKey: string, user: GitHubUser) => void | Promise<void>;
+  /**
+   * Renders a page in your own layout instead of the SDK's, for example to
+   * match the rest of your site. Gets the page, the status it is sent with,
+   * and a `PageContext`: the request it answers, and whether that request
+   * passed `authorize`, so admin-only parts of your layout can be left off
+   * the pages anyone may see. Return its full HTML, or undefined to keep the
+   * SDK's page. The SDK still
+   * sends every header, the Content-Security-Policy among them, so a page may
+   * run no script at all, load nothing, and post only to this agent or to
+   * GitHub. Escape every value you take from `page` (`escapeHtml` does it as
+   * the SDK does): none of it is escaped for you. Keep each form's `method`,
+   * `action` and field names: the `redirect-form` form posts a hidden
+   * `MANIFEST_FIELD` input holding `page.manifest`, and needs a visible submit
+   * button, since no script can send it; the `confirm-sign-in` form
+   * posts `CONFIRM_FIELDS.nonce` and `CONFIRM_FIELDS.token` holding
+   * `page.nonce` and `page.token`, and a `CONFIRM_FIELDS.decision` of
+   * `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel`. It must return
+   * synchronously. If it throws, or returns anything but a string or
+   * undefined, the SDK logs the error and sends its own page, with the same
+   * status.
+   */
+  renderPage?: (page: Page, status: number, context: PageContext) => string | undefined;
   /** Default https://api.github.com. */
   apiUrl?: string;
   /** Default https://github.com. */
   webUrl?: string;
   fetch?: typeof fetch;
   now?: () => number;
+}
+
+/** What `renderPage` is told about the request a page answers. */
+export interface PageContext {
+  /**
+   * The request the page answers. On the sign-in confirm route the SDK has
+   * already read its body, so use only the URL and headers.
+   */
+  request: Request;
+  /**
+   * True only when `authorize` passed this request. False on a 404, on the
+   * page that refuses a request `authorize` rejected, and on the sign-in
+   * pages, which anyone sent a sign-in link may reach.
+   */
+  authorized: boolean;
 }
 
 export type AppSource = 'provided' | 'created' | 'none';
@@ -477,8 +514,26 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   const redirect = (to: string) => new Response(null, { status: 303, headers: { Location: to } });
   const csp = contentSecurityPolicy(webUrl);
-  const html = (p: Page, status = 200) =>
-    new Response(page(p), {
+  /**
+   * The host's page, or the SDK's when there is no renderer, it returns
+   * undefined, or it throws or returns anything but a string (a promise from
+   * an async renderer, say). A failure must not turn a sign-in that already
+   * succeeded, or a grant already stored, into a 500.
+   */
+  function render(p: Page, status: number, context: PageContext): string {
+    if (!opts.renderPage) return page(p);
+    try {
+      const out: unknown = opts.renderPage(p, status, context);
+      if (out === undefined || out === null) return page(p);
+      if (typeof out !== 'string') throw new TypeError(`renderPage returned ${typeof out}, not a string`);
+      return out;
+    } catch (err) {
+      console.error(`github-appsdk: renderPage failed on the ${p.kind} page; serving the SDK's page instead.`, err);
+      return page(p);
+    }
+  }
+  const html = (p: Page, context: PageContext, status = 200) =>
+    new Response(render(p, status, context), {
       status,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
@@ -506,9 +561,15 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     }
   }
 
+  /** Setup routes run only after `authorize` passed. */
+  const setupContext = (req: Request): PageContext => ({ request: req, authorized: true });
+
   async function home(req: Request): Promise<Response> {
     const s = await status();
-    return html({ kind: 'status', status: s, owner: opts.owner, createPath: `${basePath}/create`, publicUrl: base });
+    return html(
+      { kind: 'status', status: s, owner: opts.owner, createPath: `${basePath}/create`, publicUrl: base },
+      setupContext(req),
+    );
   }
 
   /**
@@ -553,9 +614,10 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     `${SETUP_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=${basePath || '/'}; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
 
   async function create(req: Request): Promise<Response> {
-    if (!sameOrigin(req)) return html({ kind: 'error', message: 'Setup has to start from this page.' }, 403);
+    const ctx = setupContext(req);
+    if (!sameOrigin(req)) return html({ kind: 'error', message: 'Setup has to start from this page.' }, ctx, 403);
     if (await creds()) {
-      return html({ kind: 'error', message: 'A GitHub App is already set up. Remove it before creating another.' }, 409);
+      return html({ kind: 'error', message: 'A GitHub App is already set up. Remove it before creating another.' }, ctx, 409);
     }
     const manifest = buildManifest(opts.manifest as ManifestOptions, {
       homeUrl: base,
@@ -572,11 +634,14 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     await editSetups((pending) => {
       pending[claims.n] = { e: claims.e, b: hashOf(browser) };
     });
-    const res = html({
-      kind: 'redirect-form',
-      action: manifestPostUrl(webUrl, opts.owner, ownerType, state),
-      manifest: JSON.stringify(manifest),
-    });
+    const res = html(
+      {
+        kind: 'redirect-form',
+        action: manifestPostUrl(webUrl, opts.owner, ownerType, state),
+        manifest: JSON.stringify(manifest),
+      },
+      ctx,
+    );
     res.headers.append('Set-Cookie', setupCookie(browser, Math.floor(STATE_TTL_MS / 1000)));
     return res;
   }
@@ -584,7 +649,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   async function callback(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const fail = (message: string, status = 400) => {
-      const res = html({ kind: 'error', message }, status);
+      const res = html({ kind: 'error', message }, setupContext(req), status);
       res.headers.append('Set-Cookie', setupCookie('', 0));
       return res;
     };
@@ -633,6 +698,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     const raw = new URL(req.url).searchParams.get('installation_id');
     const id = raw && /^\d+$/.test(raw) ? Number(raw) : null;
     const c = await creds();
+    const ctx = setupContext(req);
     if (id && c) {
       // Only an installation of this app, on the configured owner, is kept.
       try {
@@ -640,13 +706,14 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
         if (inst.account?.login.toLowerCase() !== opts.owner.toLowerCase()) {
           return html(
             { kind: 'error', message: `The app was installed on ${inst.account?.login ?? 'another account'}, not ${opts.owner}. Install it on ${opts.owner}.` },
+            ctx,
             400,
           );
         }
         await update((s) => ({ ...s, installationId: id }));
         cached = null;
       } catch (err) {
-        return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, 502);
+        return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, ctx, 502);
       }
     }
     return redirect(`${base}${basePath}`);
@@ -762,7 +829,10 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return url.toString();
   }
 
-  const signInFail = (message: string, status = 400) => html({ kind: 'sign-in-error', message }, status);
+  /** The sign-in routes skip `authorize`: anyone sent a sign-in link may reach them. */
+  const signInContext = (req: Request): PageContext => ({ request: req, authorized: false });
+  const signInFail = (req: Request, message: string, status = 400) =>
+    html({ kind: 'sign-in-error', message }, signInContext(req), status);
 
   /**
    * GitHub's redirect after sign-in. It trades the code for a token and asks
@@ -771,7 +841,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
    */
   async function userCallback(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    const fail = signInFail;
+    const fail = (message: string, status?: number) => signInFail(req, message, status);
     const secret = (await store.load()).stateSecret;
     const claims = secret ? readState(secret, url.searchParams.get('state'), now()) : null;
     if (!claims || claims.p !== 'user') {
@@ -816,43 +886,46 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       await revokeUserToken(ep, client, held.token).catch(() => undefined);
       return fail('This sign-in link was already used. Ask for a new one.');
     }
-    return html({
-      kind: 'confirm-sign-in',
-      login: held.login,
-      label: entry.label,
-      action: `${basePath}${USER_CONFIRM}`,
-      nonce: claims.n,
-      token: confirmToken,
-    });
+    return html(
+      {
+        kind: 'confirm-sign-in',
+        login: held.login,
+        label: entry.label,
+        action: `${basePath}${USER_CONFIRM}`,
+        nonce: claims.n,
+        token: confirmToken,
+      },
+      signInContext(req),
+    );
   }
 
   /** The confirm page's answer: link the GitHub account, or don't. */
   async function userConfirm(req: Request): Promise<Response> {
-    if (!sameOrigin(req)) return signInFail('Confirm the sign-in from its own page.', 403);
+    if (!sameOrigin(req)) return signInFail(req, 'Confirm the sign-in from its own page.', 403);
     // Checked before anything waits on the store: the confirm page posts a
     // small urlencoded form, and its fields have fixed shapes.
-    const invalid = () => signInFail('This confirmation is not valid. Ask for a new link.');
+    const invalid = () => signInFail(req, 'This confirmation is not valid. Ask for a new link.');
     if (!(req.headers.get('content-type') ?? '').startsWith('application/x-www-form-urlencoded')) return invalid();
     if (Number(req.headers.get('content-length') ?? 0) > MAX_CONFIRM_BYTES) return invalid();
     const body = await req.text();
     if (body.length > MAX_CONFIRM_BYTES) return invalid();
     const form = new URLSearchParams(body);
-    const nonce = form.get('n') ?? '';
-    const token = form.get('c') ?? '';
+    const nonce = form.get(CONFIRM_FIELDS.nonce) ?? '';
+    const token = form.get(CONFIRM_FIELDS.token) ?? '';
     if (!/^[A-Za-z0-9_-]{16}$/.test(nonce) || !/^[A-Za-z0-9_-]{32}$/.test(token)) return invalid();
-    const confirmed = form.get('decision') === 'link';
+    const confirmed = form.get(CONFIRM_FIELDS.decision) === CONFIRM_DECISIONS.link;
     const entry = await editSignIns((pending) => {
       const found = pending[nonce];
       if (!found?.grant || !found.c || !sameSecret(found.c, token)) return null;
       delete pending[nonce];
       return found;
     });
-    if (!entry?.grant) return signInFail('This confirmation is not valid or has expired. Ask for a new link.');
+    if (!entry?.grant) return signInFail(req, 'This confirmation is not valid or has expired. Ask for a new link.');
     const client = await oauthClient();
     const held = entry.grant;
     if (!confirmed) {
       await revokeUserToken(ep, client, held.token).catch(() => undefined);
-      return html({ kind: 'sign-in-cancelled' });
+      return html({ kind: 'sign-in-cancelled' }, signInContext(req));
     }
     const userKey = entry.k;
     const previous = await serialize(async () => {
@@ -869,7 +942,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     } catch {
       // The hook handles and reports its own errors.
     }
-    return html({ kind: 'signed-in', login: held.login, label: entry.label });
+    return html({ kind: 'signed-in', login: held.login, label: entry.label }, signInContext(req));
   }
 
   /** Forgets `userKey`'s sign-in, but only if it is still `seen`: a newer one is kept. */
@@ -967,13 +1040,14 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       (route === '/installed' && req.method === 'GET') ||
       (route === USER_CALLBACK && req.method === 'GET' && !!opts.userSignIn) ||
       (route === USER_CONFIRM && req.method === 'POST' && !!opts.userSignIn);
-    if (!known) return html({ kind: 'error', message: 'Not found.' }, 404);
+    const unauthorized: PageContext = { request: req, authorized: false };
+    if (!known) return html({ kind: 'error', message: 'Not found.' }, unauthorized, 404);
     // Anyone sent a sign-in link may finish it: the signed, single-use state is
     // the check, and setup's `authorize` (often admins only) doesn't apply.
     if (route === USER_CALLBACK) return userCallback(req);
     if (route === USER_CONFIRM) return userConfirm(req);
     if (!(await opts.authorize(req))) {
-      return html({ kind: 'error', message: 'You are not allowed to set up this GitHub App.' }, 403);
+      return html({ kind: 'error', message: 'You are not allowed to set up this GitHub App.' }, unauthorized, 403);
     }
     if (route === '/create') return create(req);
     if (route === '/callback') return callback(req);
