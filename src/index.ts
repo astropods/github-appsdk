@@ -5,6 +5,7 @@ export {
   type GitHubAppOptions,
   type GitHubAppUsers,
   NotReadyError,
+  type PageContext,
   type PermissionStatus,
   type ProvidedCredentials,
   SignInRequiredError,

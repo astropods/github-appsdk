@@ -552,6 +552,23 @@ describe('a host-rendered confirm page', () => {
     expect(await app.users.token('U123')).toBe('ghu_host');
   });
 
+  test('the sign-in pages are not authorized: they skip authorize', async () => {
+    const seen: string[] = [];
+    const { app } = setup(
+      { 'POST /login/oauth/access_token': grant('ghu_one') },
+      {
+        authorize: () => true,
+        renderPage: (p, _status, { request, authorized }) => {
+          seen.push(`${p.kind} ${new URL(request.url).pathname} ${authorized}`);
+          return undefined;
+        },
+      },
+    );
+    const res = await signIn(app, 'U123');
+    expect(res?.status).toBe(200);
+    expect(seen).toEqual(['confirm-sign-in /github-app/user/callback false', 'signed-in /github-app/user/confirm false']);
+  });
+
   test('a renderer that throws on the signed-in page still shows the sign-in as done', async () => {
     const logged = spyOn(console, 'error').mockImplementation(() => undefined);
     try {

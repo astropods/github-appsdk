@@ -87,17 +87,24 @@ With `credentials` given, only the status and installed routes exist.
 
 Every page the SDK serves (setup status, errors, the sign-in confirm page and
 its results) is plain HTML of its own. To show them in your site's layout, pass
-`renderPage(page, status)`: it gets the page, a `Page` with a `kind` and the
-values to show, and the status it's sent with, and returns the page's HTML, or
-`undefined` to keep the SDK's.
+`renderPage(page, status, context)`: it gets the page, a `Page` with a `kind`
+and the values to show, the status it's sent with, and a `PageContext`, and
+returns the page's HTML, or `undefined` to keep the SDK's. A renderer that
+takes only `(page, status)` works too.
+
+`context.request` is the request the page answers, and `context.authorized` is
+true only when `authorize` passed it. It is false on a 404, on the page that
+refuses a request `authorize` rejected, and on the sign-in pages, which anyone
+sent a sign-in link may reach. Leave admin-only parts of your layout, such as
+links to your other admin pages, off a page that isn't authorized.
 
 ```ts
-import { type Page, SUBMIT_SCRIPT } from '@astropods/github-appsdk';
+import { type Page, type PageContext, SUBMIT_SCRIPT } from '@astropods/github-appsdk';
 
 const github = createGitHubApp({
   ...options,
-  renderPage: (page: Page, status: number) =>
-    page.kind === 'confirm-sign-in' ? myLayout(confirmBody(page)) : undefined,
+  renderPage: (page: Page, status: number, { authorized }: PageContext) =>
+    page.kind === 'confirm-sign-in' ? myLayout(confirmBody(page), { adminNav: authorized }) : undefined,
 });
 ```
 

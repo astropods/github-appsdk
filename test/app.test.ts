@@ -560,6 +560,29 @@ describe('renderPage', () => {
     expect(seen).toEqual(['status 200', 'error 403']);
   });
 
+  test('tells the renderer the request, and that only a request authorize passed is authorized', async () => {
+    const seen: { kind: string; status: number; url: string; authorized: boolean }[] = [];
+    const { app } = setup(
+      {},
+      {
+        manifest,
+        authorize: (r) => new URL(r.url).searchParams.has('admin'),
+        renderPage: (page, status, { request, authorized }) => {
+          seen.push({ kind: page.kind, status, url: new URL(request.url).search, authorized });
+          return undefined;
+        },
+      },
+    );
+    await app.handle(req('/github-app?admin'));
+    await app.handle(req('/github-app'));
+    await app.handle(req('/github-app/nowhere?admin'));
+    expect(seen).toEqual([
+      { kind: 'status', status: 200, url: '?admin', authorized: true },
+      { kind: 'error', status: 403, url: '', authorized: false },
+      { kind: 'error', status: 404, url: '?admin', authorized: false },
+    ]);
+  });
+
   test('keeps the SDK headers, the CSP among them, on a host page', async () => {
     const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
     const res = await app.handle(req('/github-app'));
