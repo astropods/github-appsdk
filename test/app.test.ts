@@ -2,9 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test';
 import {
   type GitHubAppOptions,
   MANIFEST_FIELD,
-  MANIFEST_FORM_ID,
   NotReadyError,
-  SUBMIT_SCRIPT,
   createGitHubApp,
   escapeHtml,
   memorySecretStore,
@@ -522,7 +520,7 @@ describe('basePath', () => {
 });
 
 describe('page headers', () => {
-  test('send nosniff and a CSP that allows only the pages own script, and forms to GitHub', async () => {
+  test('send nosniff and a CSP that allows no script, and forms to GitHub', async () => {
     const { app } = setup({}, { manifest });
     const res = await app.handle(req('/github-app/create', { method: 'POST' }));
     expect(res?.headers.get('x-content-type-options')).toBe('nosniff');
@@ -530,10 +528,17 @@ describe('page headers', () => {
     expect(csp).toContain("default-src 'none'");
     expect(csp).toContain("frame-ancestors 'none'");
     expect(csp).toContain("form-action 'self' https://github.com");
-    // The script on the page is the one the CSP's hash allows.
-    const { createHash } = await import('node:crypto');
-    const script = /<script>([^<]+)<\/script>/.exec((await res?.text()) ?? '')?.[1] ?? '';
-    expect(csp).toContain(`'sha256-${createHash('sha256').update(script).digest('base64')}'`);
+    expect(/script-src ([^;]+)/.exec(csp)?.[1]).toBe("'none'");
+  });
+
+  test('the manifest page posts the manifest with a button, and runs no script', async () => {
+    const { app } = setup({}, { manifest });
+    const html = (await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text()) ?? '';
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('<noscript');
+    const form = /<form method="post" action="https:\/\/github\.com\/[^"]+">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? '';
+    expect(form).toContain(`<input type="hidden" name="${MANIFEST_FIELD}"`);
+    expect(form).toContain('<button class="button" type="submit">Continue to GitHub</button>');
   });
 });
 
@@ -622,12 +627,10 @@ describe('renderPage', () => {
     }
   });
 
-  test("the CSP's script hash is the exported SUBMIT_SCRIPT's", async () => {
-    const { createHash } = await import('node:crypto');
+  test('a host-rendered page still gets the CSP that allows no script', async () => {
     const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
     const csp = (await app.handle(req('/github-app')))?.headers.get('content-security-policy') ?? '';
-    const hash = createHash('sha256').update(SUBMIT_SCRIPT).digest('base64');
-    expect(/script-src ([^;]+)/.exec(csp)?.[1]).toBe(`'sha256-${hash}'`);
+    expect(/script-src ([^;]+)/.exec(csp)?.[1]).toBe("'none'");
   });
 
   test('a host manifest form built from the page and the exported names posts the manifest', async () => {
@@ -637,13 +640,13 @@ describe('renderPage', () => {
         manifest,
         renderPage: (p) =>
           p.kind === 'redirect-form'
-            ? `<form id="${MANIFEST_FORM_ID}" method="post" action="${escapeHtml(p.action)}"><input type="hidden" name="${MANIFEST_FIELD}" value="${escapeHtml(p.manifest)}"></form><script>${SUBMIT_SCRIPT}</script>`
+            ? `<form method="post" action="${escapeHtml(p.action)}"><input type="hidden" name="${MANIFEST_FIELD}" value="${escapeHtml(p.manifest)}"><button type="submit">Continue to GitHub</button></form>`
             : undefined,
       },
     );
     const html = (await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text()) ?? '';
-    expect(html).toContain(`<form id="${MANIFEST_FORM_ID}"`);
-    expect(SUBMIT_SCRIPT).toContain(`getElementById('${MANIFEST_FORM_ID}')`);
+    expect(html).toContain('<form method="post" action="https://github.com/');
+    expect(html).toContain('<button type="submit">Continue to GitHub</button></form>');
     const value = new RegExp(`name="${MANIFEST_FIELD}" value="([^"]+)"`).exec(html)?.[1] ?? '';
     const decoded = value.replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
     expect(JSON.parse(decoded).name).toBe('foreman');

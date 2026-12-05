@@ -95,12 +95,12 @@ export interface GitHubAppOptions {
    * the pages anyone may see. Return its full HTML, or undefined to keep the
    * SDK's page. The SDK still
    * sends every header, the Content-Security-Policy among them, so a page may
-   * run no script but `SUBMIT_SCRIPT` on the `redirect-form` page, load
-   * nothing, and post only to this agent or to GitHub. Escape every value you
-   * take from `page` (`escapeHtml` does it as the SDK does): none of it is escaped
-   * for you. Keep each form's `method`, `action` and field names: the
-   * `redirect-form` form needs the id `MANIFEST_FORM_ID` and a hidden
-   * `MANIFEST_FIELD` input holding `page.manifest`; the `confirm-sign-in` form
+   * run no script at all, load nothing, and post only to this agent or to
+   * GitHub. Escape every value you take from `page` (`escapeHtml` does it as
+   * the SDK does): none of it is escaped for you. Keep each form's `method`,
+   * `action` and field names: the `redirect-form` form posts a hidden
+   * `MANIFEST_FIELD` input holding `page.manifest`, and needs a visible submit
+   * button, since no script can send it; the `confirm-sign-in` form
    * posts `CONFIRM_FIELDS.nonce` and `CONFIRM_FIELDS.token` holding
    * `page.nonce` and `page.token`, and a `CONFIRM_FIELDS.decision` of
    * `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel`. If it throws, the

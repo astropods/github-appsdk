@@ -1,10 +1,9 @@
 /**
- * The setup pages. Plain HTML with no script except the one that submits the
- * manifest, because GitHub's manifest flow needs a real browser form POST.
- * Every value written into a page is escaped.
+ * The setup pages. Plain HTML with no script: GitHub's manifest flow needs a
+ * real browser form POST, which the person sends with a button. Every value
+ * written into a page is escaped.
  */
 
-import { createHash } from 'node:crypto';
 import type { AppStatus } from './app.js';
 
 export type Page =
@@ -15,12 +14,6 @@ export type Page =
   | { kind: 'signed-in'; login: string; label?: string }
   | { kind: 'sign-in-cancelled' }
   | { kind: 'sign-in-error'; message: string };
-
-/**
- * The `id` of the `redirect-form` page's form. `SUBMIT_SCRIPT` submits the
- * element with this id, so a host page that renders the form must give it.
- */
-export const MANIFEST_FORM_ID = 'manifest';
 
 /** The name of the `redirect-form` page's hidden input, whose value is `page.manifest`. */
 export const MANIFEST_FIELD = 'manifest';
@@ -35,20 +28,17 @@ export const CONFIRM_FIELDS = { nonce: 'n', token: 'c', decision: 'decision' } a
 /** The values of the confirm form's `decision`: only `link` links the account. */
 export const CONFIRM_DECISIONS = { link: 'link', cancel: 'cancel' } as const;
 
-/** The pages' one script, which submits the manifest form. Allowed by hash in the CSP. */
-export const SUBMIT_SCRIPT = `document.getElementById('${MANIFEST_FORM_ID}').submit();`;
-
 /**
- * The pages' Content-Security-Policy: nothing loads from anywhere, the inline
- * style and the one script (by hash) run, forms post only to this agent or to
- * GitHub, and no site may frame them.
+ * The pages' Content-Security-Policy: nothing loads from anywhere, only the
+ * inline style applies, no script runs, forms post only to this agent or to
+ * GitHub, and no site may frame them. `default-src 'none'` already blocks
+ * scripts; `script-src 'none'` says so outright.
  */
 export function contentSecurityPolicy(webUrl: string): string {
-  const script = createHash('sha256').update(SUBMIT_SCRIPT).digest('base64');
   return [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
-    `script-src 'sha256-${script}'`,
+    "script-src 'none'",
     `form-action 'self' ${new URL(webUrl).origin}`,
     "frame-ancestors 'none'",
     "base-uri 'none'",
@@ -120,13 +110,13 @@ export function page(p: Page): string {
       return shell('GitHub App', statusBody(p));
     case 'redirect-form':
       return shell(
-        'Creating the GitHub App',
-        `<p>Taking you to GitHub to create the app.</p>
-<form id="${MANIFEST_FORM_ID}" method="post" action="${escape(p.action)}">
+        'Create the GitHub App',
+        `<h1>Create the GitHub App</h1>
+<p>GitHub shows you the app before creating it. Check its name and permissions there, then create it.</p>
+<form method="post" action="${escape(p.action)}">
 <input type="hidden" name="${MANIFEST_FIELD}" value="${escape(p.manifest)}">
-<noscript><button class="button" type="submit">Continue to GitHub</button></noscript>
-</form>
-<script>${SUBMIT_SCRIPT}</script>`,
+<button class="button" type="submit">Continue to GitHub</button>
+</form>`,
       );
     case 'error':
       return shell('GitHub App', `<h1>GitHub App</h1><p class="error">${escape(p.message)}</p>`);

@@ -99,7 +99,7 @@ sent a sign-in link may reach. Leave admin-only parts of your layout, such as
 links to your other admin pages, off a page that isn't authorized.
 
 ```ts
-import { type Page, type PageContext, SUBMIT_SCRIPT } from '@astropods/github-appsdk';
+import type { Page, PageContext } from '@astropods/github-appsdk';
 
 const github = createGitHubApp({
   ...options,
@@ -109,16 +109,16 @@ const github = createGitHubApp({
 ```
 
 The SDK still sends every header, the Content-Security-Policy among them, so a
-page you render can run no script except `SUBMIT_SCRIPT` (the `redirect-form`
-page needs it, in a `<script>` of its own, to post the manifest to GitHub),
-loads nothing, and posts forms only to this agent or to GitHub. Escape every
-value you take from `page`: the SDK escapes only its own pages, and exports the
-`escapeHtml` it uses. Keep every form's `action` and `method` as the page gives
+page you render can run no script at all, loads nothing, and posts forms only
+to this agent or to GitHub. So the `redirect-form` page hands the manifest to
+GitHub with a button the person clicks, not a script that submits it. Escape
+every value you take from `page`: the SDK escapes only its own pages, and
+exports the `escapeHtml` it uses. Keep every form's `action` and `method` as the page gives
 them, and name its fields with the SDK's constants:
 
 | Page | Form | Fields |
 |---|---|---|
-| `redirect-form` | `id` is `MANIFEST_FORM_ID`, which `SUBMIT_SCRIPT` submits | a hidden `MANIFEST_FIELD` holding `page.manifest` |
+| `redirect-form` | `method="post"` and `action` from the page, with a visible submit button | a hidden `MANIFEST_FIELD` holding `page.manifest` |
 | `confirm-sign-in` | | hidden `CONFIRM_FIELDS.nonce` and `CONFIRM_FIELDS.token` holding `page.nonce` and `page.token`; submit buttons named `CONFIRM_FIELDS.decision`, valued `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel` |
 
 ```ts

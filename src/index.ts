@@ -22,9 +22,7 @@ export {
   CONFIRM_DECISIONS,
   CONFIRM_FIELDS,
   MANIFEST_FIELD,
-  MANIFEST_FORM_ID,
   type Page,
-  SUBMIT_SCRIPT,
   escape as escapeHtml,
 } from './pages.js';
 export {
