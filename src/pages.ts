@@ -49,7 +49,8 @@ const shell = (title: string, body: string) => `<!doctype html>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; color: #1f2328; }
   h1 { font-size: 1.4rem; }
   code { background: #f6f8fa; padding: 0 .25rem; border-radius: 4px; }
-  .button { display: inline-block; background: #1f883d; color: #fff; border: 0; border-radius: 6px; padding: .5rem 1rem; font: inherit; cursor: pointer; text-decoration: none; }
+  .button { display: inline-block; background: #1f883d; color: #fff; border: 1px solid transparent; border-radius: 6px; padding: .5rem 1rem; font: inherit; line-height: 1.5; cursor: pointer; text-decoration: none; }
+  .button.secondary { background: #f6f8fa; color: #1f2328; border-color: #d1d9e0; }
   .note { color: #59636e; }
   .error { color: #d1242f; }
 </style>
@@ -116,7 +117,7 @@ export function page(p: Page): string {
 <input type="hidden" name="n" value="${escape(p.nonce)}">
 <input type="hidden" name="c" value="${escape(p.token)}">
 <button class="button" type="submit" name="decision" value="link">Link @${escape(p.login)}</button>
-<button type="submit" name="decision" value="cancel">Cancel</button>
+<button class="button secondary" type="submit" name="decision" value="cancel">Cancel</button>
 </form>`,
       );
     }

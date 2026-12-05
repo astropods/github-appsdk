@@ -83,6 +83,31 @@ const token = await github.token();
 
 With `credentials` given, only the status and installed routes exist.
 
+### Your own page layout
+
+Every page the SDK serves (setup status, errors, the sign-in confirm page and
+its results) is plain HTML of its own. To show them in your site's layout, pass
+`renderPage(page, status)`: it gets the page, a `Page` with a `kind` and the
+values to show, and the status it's sent with, and returns the page's HTML, or
+`undefined` to keep the SDK's.
+
+```ts
+import { type Page, SUBMIT_SCRIPT } from '@astropods/github-appsdk';
+
+const github = createGitHubApp({
+  ...options,
+  renderPage: (page: Page, status: number) =>
+    page.kind === 'confirm-sign-in' ? myLayout(confirmBody(page)) : undefined,
+});
+```
+
+The SDK still sends every header, the Content-Security-Policy among them, so a
+page you render can run no script except `SUBMIT_SCRIPT` (the `redirect-form`
+page needs it, in a `<script>` of its own, to post the manifest to GitHub),
+loads nothing, and posts forms only to this agent or to GitHub. Escape every
+value you take from `page`: the SDK escapes only its own pages. Keep every
+form's `action`, `method` and hidden fields as the page gives them.
+
 ### Secrets
 
 Everything the SDK keeps is secret: a created app's private key and client

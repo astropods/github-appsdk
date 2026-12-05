@@ -17,6 +17,7 @@ export {
 export { GitHubAppError, type GitHubUser, type InstallationToken } from './github.js';
 export { appJwt, normalizePrivateKey } from './jwt.js';
 export { type ManifestOptions, type OwnerType, type Permission, buildManifest } from './manifest.js';
+export { type Page, SUBMIT_SCRIPT } from './pages.js';
 export {
   type EncryptedFileStoreOptions,
   type SecretStore,

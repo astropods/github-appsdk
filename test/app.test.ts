@@ -528,6 +528,44 @@ describe('page headers', () => {
   });
 });
 
+describe('renderPage', () => {
+  test('renders every page in the host layout, with the status it is sent with', async () => {
+    const seen: string[] = [];
+    const { app } = setup(
+      {},
+      {
+        manifest,
+        authorize: (r) => new URL(r.url).searchParams.has('admin'),
+        renderPage: (page, status) => {
+          seen.push(`${page.kind} ${status}`);
+          return `<p>host ${page.kind}</p>`;
+        },
+      },
+    );
+    const home = await app.handle(req('/github-app?admin'));
+    expect(home?.status).toBe(200);
+    expect(await home?.text()).toBe('<p>host status</p>');
+    const refused = await app.handle(req('/github-app'));
+    expect(refused?.status).toBe(403);
+    expect(await refused?.text()).toBe('<p>host error</p>');
+    expect(seen).toEqual(['status 200', 'error 403']);
+  });
+
+  test('keeps the SDK headers, the CSP among them, on a host page', async () => {
+    const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
+    const res = await app.handle(req('/github-app'));
+    expect(res?.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    expect(res?.headers.get('cache-control')).toBe('no-store');
+    expect(res?.headers.get('x-frame-options')).toBe('DENY');
+    expect(res?.headers.get('content-security-policy')).toContain("form-action 'self' https://github.com");
+  });
+
+  test('undefined keeps the SDK page', async () => {
+    const { app } = setup({}, { manifest, renderPage: () => undefined });
+    expect(await (await app.handle(req('/github-app')))?.text()).toContain('Create the GitHub App');
+  });
+});
+
 describe('GET /app', () => {
   const routes = {
     'GET /app': { body: { id: 42, slug: 'foreman-bot', permissions: { issues: 'write', metadata: 'read' } } },

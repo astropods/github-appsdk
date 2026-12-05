@@ -87,6 +87,16 @@ export interface GitHubAppOptions {
    * as a failed sign-in: handle and report your own errors.
    */
   onUserSignIn?: (userKey: string, user: GitHubUser) => void | Promise<void>;
+  /**
+   * Renders a page in your own layout instead of the SDK's, for example to
+   * match the rest of your site. Gets the page and the status it is sent with;
+   * return its full HTML, or undefined to keep the SDK's page. The SDK still
+   * sends every header, the Content-Security-Policy among them, so a page may
+   * run no script but `SUBMIT_SCRIPT` on the `redirect-form` page, load
+   * nothing, and post only to this agent or to GitHub. Escape every value you
+   * take from `page`: none of it is escaped for you.
+   */
+  renderPage?: (page: Page, status: number) => string | undefined;
   /** Default https://api.github.com. */
   apiUrl?: string;
   /** Default https://github.com. */
@@ -478,7 +488,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   const redirect = (to: string) => new Response(null, { status: 303, headers: { Location: to } });
   const csp = contentSecurityPolicy(webUrl);
   const html = (p: Page, status = 200) =>
-    new Response(page(p), {
+    new Response(opts.renderPage?.(p, status) ?? page(p), {
       status,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',

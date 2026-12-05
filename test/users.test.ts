@@ -139,6 +139,15 @@ describe('the sign-in callback', () => {
     expect(a.searchParams.get('code_challenge')).not.toBe(b.searchParams.get('code_challenge'));
   });
 
+  test("the confirm page's link and cancel buttons are the same size, styled apart only by color", async () => {
+    const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
+    const page = await app.handle(callback(stateOf(await app.users.signInUrl('U123'))));
+    const html = (await page?.text()) ?? '';
+    const classOf = (value: string) => new RegExp(`<button class="([^"]+)"[^>]*value="${value}"`).exec(html)?.[1];
+    expect(classOf('link')).toBe('button');
+    expect(classOf('cancel')).toBe('button secondary');
+  });
+
   test('a link works once', async () => {
     const { app } = setup({ 'POST /login/oauth/access_token': grant('ghu_one') });
     const state = stateOf(await app.users.signInUrl('U123'));
