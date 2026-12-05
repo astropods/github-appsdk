@@ -1,5 +1,14 @@
-import { describe, expect, test } from 'bun:test';
-import { type GitHubAppOptions, NotReadyError, createGitHubApp, memorySecretStore } from '../src';
+import { describe, expect, spyOn, test } from 'bun:test';
+import {
+  type GitHubAppOptions,
+  MANIFEST_FIELD,
+  MANIFEST_FORM_ID,
+  NotReadyError,
+  SUBMIT_SCRIPT,
+  createGitHubApp,
+  escape,
+  memorySecretStore,
+} from '../src';
 import { type StoredState, stateStore } from '../src/store';
 import { signState } from '../src/state';
 import { fakeGitHub, keys, tokenReply } from './helpers';
@@ -563,6 +572,58 @@ describe('renderPage', () => {
   test('undefined keeps the SDK page', async () => {
     const { app } = setup({}, { manifest, renderPage: () => undefined });
     expect(await (await app.handle(req('/github-app')))?.text()).toContain('Create the GitHub App');
+  });
+
+  test('a renderer that throws gets the SDK page, with the same status and headers, and the error is logged', async () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { app } = setup(
+        {},
+        {
+          manifest,
+          authorize: () => false,
+          renderPage: () => {
+            throw new Error('layout broke');
+          },
+        },
+      );
+      const res = await app.handle(req('/github-app'));
+      expect(res?.status).toBe(403);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      expect(res?.headers.get('cache-control')).toBe('no-store');
+      expect(await res?.text()).toContain('You are not allowed to set up this GitHub App.');
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(String(logged.mock.calls[0]?.[1])).toContain('layout broke');
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test("the CSP's script hash is the exported SUBMIT_SCRIPT's", async () => {
+    const { createHash } = await import('node:crypto');
+    const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
+    const csp = (await app.handle(req('/github-app')))?.headers.get('content-security-policy') ?? '';
+    const hash = createHash('sha256').update(SUBMIT_SCRIPT).digest('base64');
+    expect(/script-src ([^;]+)/.exec(csp)?.[1]).toBe(`'sha256-${hash}'`);
+  });
+
+  test('a host manifest form built from the page and the exported names posts the manifest', async () => {
+    const { app } = setup(
+      {},
+      {
+        manifest,
+        renderPage: (p) =>
+          p.kind === 'redirect-form'
+            ? `<form id="${MANIFEST_FORM_ID}" method="post" action="${escape(p.action)}"><input type="hidden" name="${MANIFEST_FIELD}" value="${escape(p.manifest)}"></form><script>${SUBMIT_SCRIPT}</script>`
+            : undefined,
+      },
+    );
+    const html = (await (await app.handle(req('/github-app/create', { method: 'POST' })))?.text()) ?? '';
+    expect(html).toContain(`<form id="${MANIFEST_FORM_ID}"`);
+    expect(SUBMIT_SCRIPT).toContain(`getElementById('${MANIFEST_FORM_ID}')`);
+    const value = new RegExp(`name="${MANIFEST_FIELD}" value="([^"]+)"`).exec(html)?.[1] ?? '';
+    const decoded = value.replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
+    expect(JSON.parse(decoded).name).toBe('foreman');
   });
 });
 

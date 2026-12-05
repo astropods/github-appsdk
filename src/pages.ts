@@ -16,8 +16,27 @@ export type Page =
   | { kind: 'sign-in-cancelled' }
   | { kind: 'sign-in-error'; message: string };
 
+/**
+ * The `id` of the `redirect-form` page's form. `SUBMIT_SCRIPT` submits the
+ * element with this id, so a host page that renders the form must give it.
+ */
+export const MANIFEST_FORM_ID = 'manifest';
+
+/** The name of the `redirect-form` page's hidden input, whose value is `page.manifest`. */
+export const MANIFEST_FIELD = 'manifest';
+
+/**
+ * The field names the `confirm-sign-in` form posts, and the confirm route reads:
+ * hidden `nonce` and `token` inputs holding `page.nonce` and `page.token`, and
+ * a `decision` on each submit button.
+ */
+export const CONFIRM_FIELDS = { nonce: 'n', token: 'c', decision: 'decision' } as const;
+
+/** The values of the confirm form's `decision`: only `link` links the account. */
+export const CONFIRM_DECISIONS = { link: 'link', cancel: 'cancel' } as const;
+
 /** The pages' one script, which submits the manifest form. Allowed by hash in the CSP. */
-export const SUBMIT_SCRIPT = "document.getElementById('manifest').submit();";
+export const SUBMIT_SCRIPT = `document.getElementById('${MANIFEST_FORM_ID}').submit();`;
 
 /**
  * The pages' Content-Security-Policy: nothing loads from anywhere, the inline
@@ -36,7 +55,8 @@ export function contentSecurityPolicy(webUrl: string): string {
   ].join('; ');
 }
 
-const escape = (value: string) =>
+/** Escapes a value for HTML text or a quoted attribute, as the SDK's own pages do. */
+export const escape = (value: string): string =>
   value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const shell = (title: string, body: string) => `<!doctype html>
@@ -98,8 +118,8 @@ export function page(p: Page): string {
       return shell(
         'Creating the GitHub App',
         `<p>Taking you to GitHub to create the app.</p>
-<form id="manifest" method="post" action="${escape(p.action)}">
-<input type="hidden" name="manifest" value="${escape(p.manifest)}">
+<form id="${MANIFEST_FORM_ID}" method="post" action="${escape(p.action)}">
+<input type="hidden" name="${MANIFEST_FIELD}" value="${escape(p.manifest)}">
 <noscript><button class="button" type="submit">Continue to GitHub</button></noscript>
 </form>
 <script>${SUBMIT_SCRIPT}</script>`,
@@ -114,10 +134,10 @@ export function page(p: Page): string {
 <p>This links GitHub <code>@${escape(p.login)}</code> to ${whose}. It will then be able to act on GitHub as you.</p>
 <p class="note">Only continue if that is you. If someone sent you this link, cancel.</p>
 <form method="post" action="${escape(p.action)}">
-<input type="hidden" name="n" value="${escape(p.nonce)}">
-<input type="hidden" name="c" value="${escape(p.token)}">
-<button class="button" type="submit" name="decision" value="link">Link @${escape(p.login)}</button>
-<button class="button secondary" type="submit" name="decision" value="cancel">Cancel</button>
+<input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escape(p.nonce)}">
+<input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escape(p.token)}">
+<button class="button" type="submit" name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.link}">Link @${escape(p.login)}</button>
+<button class="button secondary" type="submit" name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.cancel}">Cancel</button>
 </form>`,
       );
     }

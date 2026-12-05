@@ -26,7 +26,7 @@ import {
 } from './github.js';
 import { appJwt, normalizePrivateKey } from './jwt.js';
 import { type ManifestOptions, type OwnerType, buildManifest, installUrl, manifestPostUrl } from './manifest.js';
-import { type Page, contentSecurityPolicy, page } from './pages.js';
+import { CONFIRM_DECISIONS, CONFIRM_FIELDS, type Page, contentSecurityPolicy, page } from './pages.js';
 import { type SecretStore, memorySecretStore } from './secrets.js';
 import { STATE_TTL_MS, type StatePayload, newStateSecret, readState, signState, verifyState } from './state.js';
 import { type StoredState, stateStore } from './store.js';
@@ -94,7 +94,14 @@ export interface GitHubAppOptions {
    * sends every header, the Content-Security-Policy among them, so a page may
    * run no script but `SUBMIT_SCRIPT` on the `redirect-form` page, load
    * nothing, and post only to this agent or to GitHub. Escape every value you
-   * take from `page`: none of it is escaped for you.
+   * take from `page` (`escape` does it as the SDK does): none of it is escaped
+   * for you. Keep each form's `method`, `action` and field names: the
+   * `redirect-form` form needs the id `MANIFEST_FORM_ID` and a hidden
+   * `MANIFEST_FIELD` input holding `page.manifest`; the `confirm-sign-in` form
+   * posts `CONFIRM_FIELDS.nonce` and `CONFIRM_FIELDS.token` holding
+   * `page.nonce` and `page.token`, and a `CONFIRM_FIELDS.decision` of
+   * `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel`. If it throws, the
+   * SDK logs the error and sends its own page, with the same status.
    */
   renderPage?: (page: Page, status: number) => string | undefined;
   /** Default https://api.github.com. */
@@ -487,8 +494,22 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   const redirect = (to: string) => new Response(null, { status: 303, headers: { Location: to } });
   const csp = contentSecurityPolicy(webUrl);
+  /**
+   * The host's page, or the SDK's when there is no renderer, it returns
+   * undefined, or it throws. A throw must not turn a sign-in that already
+   * succeeded, or a grant already stored, into a 500.
+   */
+  function render(p: Page, status: number): string {
+    if (!opts.renderPage) return page(p);
+    try {
+      return opts.renderPage(p, status) ?? page(p);
+    } catch (err) {
+      console.error(`github-appsdk: renderPage threw on the ${p.kind} page; serving the SDK's page instead.`, err);
+      return page(p);
+    }
+  }
   const html = (p: Page, status = 200) =>
-    new Response(opts.renderPage?.(p, status) ?? page(p), {
+    new Response(render(p, status), {
       status,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
@@ -847,10 +868,10 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     const body = await req.text();
     if (body.length > MAX_CONFIRM_BYTES) return invalid();
     const form = new URLSearchParams(body);
-    const nonce = form.get('n') ?? '';
-    const token = form.get('c') ?? '';
+    const nonce = form.get(CONFIRM_FIELDS.nonce) ?? '';
+    const token = form.get(CONFIRM_FIELDS.token) ?? '';
     if (!/^[A-Za-z0-9_-]{16}$/.test(nonce) || !/^[A-Za-z0-9_-]{32}$/.test(token)) return invalid();
-    const confirmed = form.get('decision') === 'link';
+    const confirmed = form.get(CONFIRM_FIELDS.decision) === CONFIRM_DECISIONS.link;
     const entry = await editSignIns((pending) => {
       const found = pending[nonce];
       if (!found?.grant || !found.c || !sameSecret(found.c, token)) return null;

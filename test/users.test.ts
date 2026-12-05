@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
-import { describe, expect, test } from 'bun:test';
-import { type GitHubAppOptions, SignInRequiredError, createGitHubApp, memorySecretStore } from '../src';
+import { describe, expect, spyOn, test } from 'bun:test';
+import {
+  CONFIRM_DECISIONS,
+  CONFIRM_FIELDS,
+  type GitHubAppOptions,
+  SignInRequiredError,
+  createGitHubApp,
+  escape,
+  memorySecretStore,
+} from '../src';
 import { signState } from '../src/state';
 import { type Call, fakeGitHub, keys } from './helpers';
 
@@ -503,6 +511,68 @@ describe('the confirm step', () => {
     tick(10 * 60 * 1000 + 1);
     expect((await app.handle(confirm(fields)))?.status).toBe(400);
     expect(await app.users.get('U123')).toBeNull();
+  });
+});
+
+describe('a host-rendered confirm page', () => {
+  test('a form built from the page values and the exported names links the account', async () => {
+    const { app, signedIn } = setup(
+      { 'POST /login/oauth/access_token': grant('ghu_host') },
+      {
+        renderPage: (p) =>
+          p.kind === 'confirm-sign-in'
+            ? `<main class="host"><form method="post" action="${escape(p.action)}">
+<input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escape(p.nonce)}">
+<input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escape(p.token)}">
+<button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.link}">Yes</button>
+<button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.cancel}">No</button>
+</form></main>`
+            : undefined,
+      },
+    );
+    const page = (await (await app.handle(callback(stateOf(await app.users.signInUrl('U123')))))?.text()) ?? '';
+    expect(page).toContain('<main class="host">');
+    // Submit the form as a browser would, pressing the link button.
+    const action = /action="([^"]+)"/.exec(page)?.[1] ?? '';
+    const form = new URLSearchParams();
+    for (const [, name, value] of page.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]+)">/g)) {
+      form.set(name ?? '', value ?? '');
+    }
+    const [, button, value] = /<button name="([^"]+)" value="([^"]+)">Yes/.exec(page) ?? [];
+    form.set(button ?? '', value ?? '');
+    const res = await app.handle(
+      new Request(`${PUBLIC}${action}`, {
+        method: 'POST',
+        headers: { origin: PUBLIC, 'content-type': 'application/x-www-form-urlencoded' },
+        body: form.toString(),
+      }),
+    );
+    expect(res?.status).toBe(200);
+    expect(signedIn).toEqual(['U123=octocat']);
+    expect(await app.users.token('U123')).toBe('ghu_host');
+  });
+
+  test('a renderer that throws on the signed-in page still shows the sign-in as done', async () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { app } = setup(
+        { 'POST /login/oauth/access_token': grant('ghu_one') },
+        {
+          renderPage: (p) => {
+            if (p.kind === 'signed-in') throw new Error('layout broke');
+            return undefined;
+          },
+        },
+      );
+      const res = await signIn(app, 'U123');
+      expect(res?.status).toBe(200);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      expect(await res?.text()).toContain('Signed in to GitHub');
+      expect(await app.users.token('U123')).toBe('ghu_one');
+      expect(logged).toHaveBeenCalledTimes(1);
+    } finally {
+      logged.mockRestore();
+    }
   });
 });
 
