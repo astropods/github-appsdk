@@ -55,7 +55,11 @@ export function contentSecurityPolicy(webUrl: string): string {
   ].join('; ');
 }
 
-/** Escapes a value for HTML text or a quoted attribute, as the SDK's own pages do. */
+/**
+ * Escapes a value for HTML text or a quoted attribute, as the SDK's own pages
+ * do. Exported as `escapeHtml`, so a host that forgets the import gets an error
+ * rather than the global `escape`.
+ */
 export const escape = (value: string): string =>
   value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 

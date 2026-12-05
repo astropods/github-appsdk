@@ -6,7 +6,7 @@ import {
   type GitHubAppOptions,
   SignInRequiredError,
   createGitHubApp,
-  escape,
+  escapeHtml,
   memorySecretStore,
 } from '../src';
 import { signState } from '../src/state';
@@ -521,9 +521,9 @@ describe('a host-rendered confirm page', () => {
       {
         renderPage: (p) =>
           p.kind === 'confirm-sign-in'
-            ? `<main class="host"><form method="post" action="${escape(p.action)}">
-<input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escape(p.nonce)}">
-<input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escape(p.token)}">
+            ? `<main class="host"><form method="post" action="${escapeHtml(p.action)}">
+<input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escapeHtml(p.nonce)}">
+<input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escapeHtml(p.token)}">
 <button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.link}">Yes</button>
 <button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.cancel}">No</button>
 </form></main>`

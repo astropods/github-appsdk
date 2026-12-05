@@ -6,7 +6,7 @@ import {
   NotReadyError,
   SUBMIT_SCRIPT,
   createGitHubApp,
-  escape,
+  escapeHtml,
   memorySecretStore,
 } from '../src';
 import { type StoredState, stateStore } from '../src/store';
@@ -614,7 +614,7 @@ describe('renderPage', () => {
         manifest,
         renderPage: (p) =>
           p.kind === 'redirect-form'
-            ? `<form id="${MANIFEST_FORM_ID}" method="post" action="${escape(p.action)}"><input type="hidden" name="${MANIFEST_FIELD}" value="${escape(p.manifest)}"></form><script>${SUBMIT_SCRIPT}</script>`
+            ? `<form id="${MANIFEST_FORM_ID}" method="post" action="${escapeHtml(p.action)}"><input type="hidden" name="${MANIFEST_FIELD}" value="${escapeHtml(p.manifest)}"></form><script>${SUBMIT_SCRIPT}</script>`
             : undefined,
       },
     );

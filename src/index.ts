@@ -24,7 +24,7 @@ export {
   MANIFEST_FORM_ID,
   type Page,
   SUBMIT_SCRIPT,
-  escape,
+  escape as escapeHtml,
 } from './pages.js';
 export {
   type EncryptedFileStoreOptions,

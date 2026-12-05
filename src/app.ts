@@ -94,7 +94,7 @@ export interface GitHubAppOptions {
    * sends every header, the Content-Security-Policy among them, so a page may
    * run no script but `SUBMIT_SCRIPT` on the `redirect-form` page, load
    * nothing, and post only to this agent or to GitHub. Escape every value you
-   * take from `page` (`escape` does it as the SDK does): none of it is escaped
+   * take from `page` (`escapeHtml` does it as the SDK does): none of it is escaped
    * for you. Keep each form's `method`, `action` and field names: the
    * `redirect-form` form needs the id `MANIFEST_FORM_ID` and a hidden
    * `MANIFEST_FIELD` input holding `page.manifest`; the `confirm-sign-in` form

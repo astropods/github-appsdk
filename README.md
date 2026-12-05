@@ -106,7 +106,7 @@ page you render can run no script except `SUBMIT_SCRIPT` (the `redirect-form`
 page needs it, in a `<script>` of its own, to post the manifest to GitHub),
 loads nothing, and posts forms only to this agent or to GitHub. Escape every
 value you take from `page`: the SDK escapes only its own pages, and exports the
-`escape` it uses. Keep every form's `action` and `method` as the page gives
+`escapeHtml` it uses. Keep every form's `action` and `method` as the page gives
 them, and name its fields with the SDK's constants:
 
 | Page | Form | Fields |
@@ -115,13 +115,13 @@ them, and name its fields with the SDK's constants:
 | `confirm-sign-in` | | hidden `CONFIRM_FIELDS.nonce` and `CONFIRM_FIELDS.token` holding `page.nonce` and `page.token`; submit buttons named `CONFIRM_FIELDS.decision`, valued `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel` |
 
 ```ts
-import { CONFIRM_DECISIONS, CONFIRM_FIELDS, escape } from '@astropods/github-appsdk';
+import { CONFIRM_DECISIONS, CONFIRM_FIELDS, escapeHtml } from '@astropods/github-appsdk';
 
 const confirmBody = (p: Extract<Page, { kind: 'confirm-sign-in' }>) => `
-<form method="post" action="${escape(p.action)}">
-  <input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escape(p.nonce)}">
-  <input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escape(p.token)}">
-  <button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.link}">Link @${escape(p.login)}</button>
+<form method="post" action="${escapeHtml(p.action)}">
+  <input type="hidden" name="${CONFIRM_FIELDS.nonce}" value="${escapeHtml(p.nonce)}">
+  <input type="hidden" name="${CONFIRM_FIELDS.token}" value="${escapeHtml(p.token)}">
+  <button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.link}">Link @${escapeHtml(p.login)}</button>
   <button name="${CONFIRM_FIELDS.decision}" value="${CONFIRM_DECISIONS.cancel}">Cancel</button>
 </form>`;
 ```
