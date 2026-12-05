@@ -103,8 +103,10 @@ export interface GitHubAppOptions {
    * button, since no script can send it; the `confirm-sign-in` form
    * posts `CONFIRM_FIELDS.nonce` and `CONFIRM_FIELDS.token` holding
    * `page.nonce` and `page.token`, and a `CONFIRM_FIELDS.decision` of
-   * `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel`. If it throws, the
-   * SDK logs the error and sends its own page, with the same status.
+   * `CONFIRM_DECISIONS.link` or `CONFIRM_DECISIONS.cancel`. It must return
+   * synchronously. If it throws, or returns anything but a string or
+   * undefined, the SDK logs the error and sends its own page, with the same
+   * status.
    */
   renderPage?: (page: Page, status: number, context: PageContext) => string | undefined;
   /** Default https://api.github.com. */
@@ -117,7 +119,10 @@ export interface GitHubAppOptions {
 
 /** What `renderPage` is told about the request a page answers. */
 export interface PageContext {
-  /** The request the page answers. */
+  /**
+   * The request the page answers. On the sign-in confirm route the SDK has
+   * already read its body, so use only the URL and headers.
+   */
   request: Request;
   /**
    * True only when `authorize` passed this request. False on a 404, on the
@@ -511,15 +516,19 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   const csp = contentSecurityPolicy(webUrl);
   /**
    * The host's page, or the SDK's when there is no renderer, it returns
-   * undefined, or it throws. A throw must not turn a sign-in that already
+   * undefined, or it throws or returns anything but a string (a promise from
+   * an async renderer, say). A failure must not turn a sign-in that already
    * succeeded, or a grant already stored, into a 500.
    */
   function render(p: Page, status: number, context: PageContext): string {
     if (!opts.renderPage) return page(p);
     try {
-      return opts.renderPage(p, status, context) ?? page(p);
+      const out: unknown = opts.renderPage(p, status, context);
+      if (out === undefined || out === null) return page(p);
+      if (typeof out !== 'string') throw new TypeError(`renderPage returned ${typeof out}, not a string`);
+      return out;
     } catch (err) {
-      console.error(`github-appsdk: renderPage threw on the ${p.kind} page; serving the SDK's page instead.`, err);
+      console.error(`github-appsdk: renderPage failed on the ${p.kind} page; serving the SDK's page instead.`, err);
       return page(p);
     }
   }

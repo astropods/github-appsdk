@@ -627,6 +627,29 @@ describe('renderPage', () => {
     }
   });
 
+  test('a renderer that returns a non-string, such as a promise, gets the SDK page, and the error is logged', async () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { app } = setup(
+        {},
+        {
+          manifest,
+          renderPage: (async () => '<p>host</p>') as any,
+        },
+      );
+      const res = await app.handle(req('/github-app'));
+      expect(res?.status).toBe(200);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = (await res?.text()) ?? '';
+      expect(html).toContain('Create the GitHub App');
+      expect(html).not.toContain('[object Promise]');
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(String(logged.mock.calls[0]?.[1])).toContain('renderPage returned object, not a string');
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   test('a host-rendered page still gets the CSP that allows no script', async () => {
     const { app } = setup({}, { manifest, renderPage: () => '<p>host</p>' });
     const csp = (await app.handle(req('/github-app')))?.headers.get('content-security-policy') ?? '';

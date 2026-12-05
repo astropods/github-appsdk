@@ -89,11 +89,12 @@ Every page the SDK serves (setup status, errors, the sign-in confirm page and
 its results) is plain HTML of its own. To show them in your site's layout, pass
 `renderPage(page, status, context)`: it gets the page, a `Page` with a `kind`
 and the values to show, the status it's sent with, and a `PageContext`, and
-returns the page's HTML, or `undefined` to keep the SDK's. A renderer that
-takes only `(page, status)` works too.
+returns the page's HTML as a string, synchronously, or `undefined` to keep the
+SDK's. A renderer that takes only `(page, status)` works too.
 
-`context.request` is the request the page answers, and `context.authorized` is
-true only when `authorize` passed it. It is false on a 404, on the page that
+`context.request` is the request the page answers. Its body may already have
+been read (the sign-in confirm route reads it), so use only its URL and
+headers. `context.authorized` is true only when `authorize` passed it. It is false on a 404, on the page that
 refuses a request `authorize` rejected, and on the sign-in pages, which anyone
 sent a sign-in link may reach. Leave admin-only parts of your layout, such as
 links to your other admin pages, off a page that isn't authorized.
@@ -133,8 +134,9 @@ const confirmBody = (p: Extract<Page, { kind: 'confirm-sign-in' }>) => `
 </form>`;
 ```
 
-If `renderPage` throws, the SDK logs the error and sends its own page instead,
-with the same status and headers, so a sign-in that already went through still
+If `renderPage` throws, or returns anything but a string or `undefined` (a
+promise from an async function, say), the SDK logs the error and sends its own
+page instead, with the same status and headers, so a sign-in that already went through still
 shows as done.
 
 ### Secrets
