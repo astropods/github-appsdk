@@ -151,7 +151,8 @@ export interface InstallationToken {
 export interface InstallationTokenOptions {
   /**
    * Limit the token to these repositories of the installation, by name (no
-   * owner). Without it, the token reaches every repository the app is installed on.
+   * owner). Without it, the token reaches every repository the app is
+   * installed on. An empty list is an error, never the whole installation.
    */
   repositories?: string[];
 }
@@ -168,7 +169,7 @@ export async function createInstallationToken(
     `/app/installations/${installationId}/access_tokens`,
     jwt,
     'minting a GitHub App installation token',
-    options.repositories?.length ? { repositories: options.repositories } : undefined,
+    options.repositories === undefined ? undefined : { repositories: options.repositories },
   );
   return { token: out.token, expiresAt: Date.parse(out.expires_at) };
 }

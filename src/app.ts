@@ -438,7 +438,9 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       names.set(name.toLowerCase(), name);
     }
     const keys = [...names.keys()].sort();
-    return keys.length ? { repositories: keys.map((k) => names.get(k)!), key: keys.join(',') } : { key: '' };
+    if (options.repositories === undefined) return { key: '' };
+    if (!keys.length) throw new TypeError('repositories is empty: name at least one, or leave it out for the whole installation');
+    return { repositories: keys.map((k) => names.get(k)!), key: keys.join(',') };
   }
 
   async function mint(options: InstallationTokenOptions): Promise<InstallationToken> {
@@ -463,21 +465,34 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
 
   async function installationToken(options?: InstallationTokenOptions): Promise<InstallationToken> {
     const { repositories, key } = scope(options);
-    const entry = tokens.get(key) ?? {};
-    tokens.set(key, entry);
-    if (entry.cached && entry.cached.expiresAt - REFRESH_MARGIN_MS > now()) return entry.cached;
-    if (!entry.minting) {
-      const minting = mint({ repositories })
-        .then((t) => {
-          if (tokens.get(key) === entry) entry.cached = t;
-          return t;
-        })
-        .finally(() => {
-          if (entry.minting === minting) entry.minting = undefined;
-        });
-      entry.minting = minting;
+    let entry = tokens.get(key);
+    if (entry?.cached) {
+      if (entry.cached.expiresAt - REFRESH_MARGIN_MS > now()) return entry.cached;
+      entry.cached = undefined;
     }
-    return entry.minting;
+    if (entry?.minting) return entry.minting;
+    if (!entry) {
+      entry = {};
+      tokens.set(key, entry);
+    }
+    const current = entry;
+    // `tokens.get(key) === current` stops a mint that a clear overtook from refilling the cache.
+    const minting = mint({ repositories })
+      .then(
+        (t) => {
+          if (tokens.get(key) === current) current.cached = t;
+          return t;
+        },
+        (err: unknown) => {
+          if (tokens.get(key) === current && !current.cached) tokens.delete(key);
+          throw err;
+        },
+      )
+      .finally(() => {
+        if (current.minting === minting) current.minting = undefined;
+      });
+    current.minting = minting;
+    return minting;
   }
 
   async function status(): Promise<AppStatus> {

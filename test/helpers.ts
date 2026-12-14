@@ -16,7 +16,7 @@ export interface Call {
 type Reply = { status?: number; body: unknown };
 
 /** A GitHub that answers by "METHOD path" and records every call. */
-export function fakeGitHub(routes: Record<string, Reply | ((call: Call) => Reply)>) {
+export function fakeGitHub(routes: Record<string, Reply | ((call: Call) => Reply | Promise<Reply>)>) {
   const calls: Call[] = [];
   const impl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -26,7 +26,7 @@ export function fakeGitHub(routes: Record<string, Reply | ((call: Call) => Reply
     calls.push(call);
     const route = routes[`${call.method} ${call.path}`];
     if (!route) return Response.json({ message: 'Not Found' }, { status: 404 });
-    const reply = typeof route === 'function' ? route(call) : route;
+    const reply = await (typeof route === 'function' ? route(call) : route);
     return Response.json(reply.body, { status: reply.status ?? 200 });
   }) as typeof fetch;
   return { impl, calls };
