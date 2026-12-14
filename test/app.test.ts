@@ -163,6 +163,44 @@ describe('tokens from a provided app', () => {
   });
 });
 
+describe('repository-scoped tokens', () => {
+  const routes = (mint: (call: { body: Record<string, unknown> | null }) => ReturnType<typeof tokenReply>) => ({
+    'GET /orgs/astropods/installation': { body: { id: 9, account: { login: 'astropods' } } },
+    'POST /app/installations/9/access_tokens': mint,
+  });
+
+  test('asks GitHub for a token limited to the named repositories', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_scoped', T0 + HOUR)), { credentials: provided });
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_scoped');
+    const mint = gh.calls.find((c) => c.path === '/app/installations/9/access_tokens');
+    expect(mint?.body).toEqual({ repositories: ['foreman'] });
+  });
+
+  test('an unscoped token sends no body, as before', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_all', T0 + HOUR)), { credentials: provided });
+    await app.token();
+    expect(gh.calls.find((c) => c.path === '/app/installations/9/access_tokens')?.body).toBeNull();
+  });
+
+  test('caches each scope on its own, so a scoped token is never handed out for another scope', async () => {
+    const { app, gh } = setup(
+      routes((call) => tokenReply(`ghs_${(call.body?.repositories as string[] | undefined)?.join('+') ?? 'all'}`, T0 + HOUR)),
+      { credentials: provided },
+    );
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_foreman');
+    expect(await app.token({ repositories: ['other'] })).toBe('ghs_other');
+    expect(await app.token()).toBe('ghs_all');
+    expect(await app.token({ repositories: ['Foreman'] }), 'repository names match without regard to case').toBe('ghs_foreman');
+    expect(gh.calls.filter((c) => c.path === '/app/installations/9/access_tokens')).toHaveLength(3);
+  });
+
+  test('refuses an owner/name or anything else that is not a repository name', async () => {
+    const { app } = setup(routes(() => tokenReply('ghs', T0 + HOUR)), { credentials: provided });
+    await expect(app.token({ repositories: ['astropods/foreman'] })).rejects.toThrow('without its owner');
+    await expect(app.token({ repositories: ['../x'] })).rejects.toThrow('not a repository name');
+  });
+});
+
 describe('status', () => {
   test('reports no app before one is created', async () => {
     const { app } = setup({}, { manifest });

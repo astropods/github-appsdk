@@ -32,6 +32,7 @@ async function call<T>(
   path: string,
   auth: string | null,
   what: string,
+  body?: unknown,
 ): Promise<T> {
   let res: Response;
   try {
@@ -41,7 +42,9 @@ async function call<T>(
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
         ...(auth ? { Authorization: `Bearer ${auth}` } : {}),
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(15_000),
     });
   } catch (err) {
@@ -145,10 +148,19 @@ export interface InstallationToken {
   expiresAt: number;
 }
 
+export interface InstallationTokenOptions {
+  /**
+   * Limit the token to these repositories of the installation, by name (no
+   * owner). Without it, the token reaches every repository the app is installed on.
+   */
+  repositories?: string[];
+}
+
 export async function createInstallationToken(
   ep: Endpoints,
   jwt: string,
   installationId: number,
+  options: InstallationTokenOptions = {},
 ): Promise<InstallationToken> {
   const out = await call<{ token: string; expires_at: string }>(
     ep,
@@ -156,6 +168,7 @@ export async function createInstallationToken(
     `/app/installations/${installationId}/access_tokens`,
     jwt,
     'minting a GitHub App installation token',
+    options.repositories?.length ? { repositories: options.repositories } : undefined,
   );
   return { token: out.token, expiresAt: Date.parse(out.expires_at) };
 }

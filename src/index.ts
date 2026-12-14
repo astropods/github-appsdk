@@ -15,7 +15,7 @@ export {
   createGitHubApp,
   missingPermissions,
 } from './app.js';
-export { GitHubAppError, type GitHubUser, type InstallationToken } from './github.js';
+export { GitHubAppError, type GitHubUser, type InstallationToken, type InstallationTokenOptions } from './github.js';
 export { appJwt, normalizePrivateKey } from './jwt.js';
 export { type ManifestOptions, type OwnerType, type Permission, buildManifest } from './manifest.js';
 export {

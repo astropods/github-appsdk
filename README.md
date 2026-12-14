@@ -167,6 +167,11 @@ nothing is ever written to disk in the clear.
   before it expires. Concurrent callers share one request.
 - `installationToken()` returns the token with its expiry, to hand to another
   process that can't hold the private key.
+- `token({ repositories: ['name'] })` and `installationToken({ repositories })`
+  limit the token to those repositories of the installation, by name alone.
+  Hand a process that works on one repository a token for that repository, so
+  a leak can't reach the others. Each scope is cached on its own; names match
+  without regard to case.
 - The installation is taken from the store, or looked up on `owner` (as an
   organization, then a user) and remembered. An app installs once per account,
   so the lookup always finds the right one.
