@@ -163,6 +163,117 @@ describe('tokens from a provided app', () => {
   });
 });
 
+describe('repository-scoped tokens', () => {
+  const routes = (mint: (call: { body: Record<string, unknown> | null }) => ReturnType<typeof tokenReply>) => ({
+    'GET /orgs/astropods/installation': { body: { id: 9, account: { login: 'astropods' } } },
+    'POST /app/installations/9/access_tokens': mint,
+  });
+
+  test('asks GitHub for a token limited to the named repositories', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_scoped', T0 + HOUR)), { credentials: provided });
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_scoped');
+    const mint = gh.calls.find((c) => c.path === '/app/installations/9/access_tokens');
+    expect(mint?.body).toEqual({ repositories: ['foreman'] });
+  });
+
+  test('an unscoped token sends no body, as before', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_all', T0 + HOUR)), { credentials: provided });
+    await app.token();
+    expect(gh.calls.find((c) => c.path === '/app/installations/9/access_tokens')?.body).toBeNull();
+  });
+
+  test('caches each scope on its own, so a scoped token is never handed out for another scope', async () => {
+    const { app, gh } = setup(
+      routes((call) => tokenReply(`ghs_${(call.body?.repositories as string[] | undefined)?.join('+') ?? 'all'}`, T0 + HOUR)),
+      { credentials: provided },
+    );
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_foreman');
+    expect(await app.token({ repositories: ['other'] })).toBe('ghs_other');
+    expect(await app.token()).toBe('ghs_all');
+    expect(await app.token({ repositories: ['Foreman'] }), 'repository names match without regard to case').toBe('ghs_foreman');
+    expect(gh.calls.filter((c) => c.path === '/app/installations/9/access_tokens')).toHaveLength(3);
+  });
+
+  const mintCalls = (gh: { calls: { path: string; body: Record<string, unknown> | null }[] }) =>
+    gh.calls.filter((c) => c.path === '/app/installations/9/access_tokens');
+
+  test('an empty list is an error, never a token for the whole installation', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_all', T0 + HOUR)), { credentials: provided });
+    await expect(app.token({ repositories: [] })).rejects.toThrow('repositories is empty');
+    expect(mintCalls(gh)).toHaveLength(0);
+  });
+
+  test('a scoped mint that failed is tried again on the next call', async () => {
+    let n = 0;
+    const { app, gh } = setup(
+      routes(() => (++n === 1 ? { status: 500, body: { message: 'boom' } } : tokenReply('ghs_retry', T0 + HOUR))),
+      { credentials: provided },
+    );
+    await expect(app.token({ repositories: ['foreman'] })).rejects.toThrow('HTTP 500');
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_retry');
+    expect(mintCalls(gh)).toHaveLength(2);
+  });
+
+  test('concurrent callers of one scope share a single mint', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_shared', T0 + HOUR)), { credentials: provided });
+    const tokens = await Promise.all([1, 2, 3].map(() => app.token({ repositories: ['foreman'] })));
+    expect(tokens).toEqual(['ghs_shared', 'ghs_shared', 'ghs_shared']);
+    expect(mintCalls(gh)).toHaveLength(1);
+  });
+
+  test('names that differ only in case send one repository', async () => {
+    const { app, gh } = setup(routes(() => tokenReply('ghs_one', T0 + HOUR)), { credentials: provided });
+    await app.token({ repositories: ['a', 'A'] });
+    expect((mintCalls(gh)[0]?.body?.repositories as string[]).length).toBe(1);
+  });
+
+  const createdApp = () => withState({ app: { appId: '1', slug: 's', privateKey: keys.privateKey }, installationId: 9 });
+
+  test('a new installation drops cached scoped tokens, so the next call mints again', async () => {
+    let n = 0;
+    const { app, gh } = setup(
+      {
+        'GET /app/installations/9': { body: { id: 9, account: { login: 'astropods' } } },
+        'POST /app/installations/9/access_tokens': () => tokenReply(`ghs_${++n}`, T0 + HOUR),
+      },
+      { manifest, store: createdApp() },
+    );
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_1');
+    expect((await app.handle(req('/github-app/installed?installation_id=9')))?.status).toBe(303);
+    expect(await app.token({ repositories: ['foreman'] })).toBe('ghs_2');
+    expect(mintCalls(gh)).toHaveLength(2);
+  });
+
+  test('a scoped mint still in flight when the installation changes does not refill the cache', async () => {
+    let n = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { app, gh } = setup(
+      {
+        'GET /app/installations/9': { body: { id: 9, account: { login: 'astropods' } } },
+        'POST /app/installations/9/access_tokens': async () => {
+          const mine = ++n;
+          if (mine === 1) await gate;
+          return tokenReply(`ghs_${mine}`, T0 + HOUR);
+        },
+      },
+      { manifest, store: createdApp() },
+    );
+    const pending = app.token({ repositories: ['foreman'] });
+    while (mintCalls(gh).length === 0) await new Promise((r) => setTimeout(r, 1));
+    expect((await app.handle(req('/github-app/installed?installation_id=9')))?.status).toBe(303);
+    release();
+    expect(await pending, 'the caller that started it still gets its answer').toBe('ghs_1');
+    expect(await app.token({ repositories: ['foreman'] }), 'the token from before the change is not reused').toBe('ghs_2');
+  });
+
+  test('refuses an owner/name or anything else that is not a repository name', async () => {
+    const { app } = setup(routes(() => tokenReply('ghs', T0 + HOUR)), { credentials: provided });
+    await expect(app.token({ repositories: ['astropods/foreman'] })).rejects.toThrow('without its owner');
+    await expect(app.token({ repositories: ['../x'] })).rejects.toThrow('not a repository name');
+  });
+});
+
 describe('status', () => {
   test('reports no app before one is created', async () => {
     const { app } = setup({}, { manifest });

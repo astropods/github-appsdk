@@ -16,6 +16,7 @@ import {
   type UserTokenGrant,
   convertManifestCode,
   createInstallationToken,
+  type InstallationTokenOptions,
   exchangeUserCode,
   findInstallation,
   getApp,
@@ -226,10 +227,14 @@ export interface GitHubAppUsers {
 }
 
 export interface GitHubApp {
-  /** An installation token for the owner, cached until about five minutes before it expires. */
-  token(): Promise<string>;
+  /**
+   * An installation token for the owner, cached until about five minutes before
+   * it expires. `repositories` limits it to those repositories, each scope
+   * cached on its own.
+   */
+  token(options?: InstallationTokenOptions): Promise<string>;
   /** The token with its expiry, for handing to another process. */
-  installationToken(): Promise<InstallationToken>;
+  installationToken(options?: InstallationTokenOptions): Promise<InstallationToken>;
   status(): Promise<AppStatus>;
   /**
    * Serves the setup page and GitHub's redirects under `basePath`. Returns null
@@ -373,8 +378,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     ? { ...opts.credentials, privateKey: normalizePrivateKey(opts.credentials.privateKey) }
     : null;
 
-  let cached: InstallationToken | null = null;
-  let minting: Promise<InstallationToken> | null = null;
+  const tokens = new Map<string, { cached?: InstallationToken; minting?: Promise<InstallationToken> }>();
   interface Creds {
     /** What signs the app's JWT: the client ID, or the app ID for an app stored without one. */
     issuer: string;
@@ -424,7 +428,22 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     return found.id;
   }
 
-  async function mint(): Promise<InstallationToken> {
+  /** Repository names, de-duplicated without regard to case, and the cache key for their scope. */
+  function scope(options: InstallationTokenOptions = {}): { repositories?: string[]; key: string } {
+    const names = new Map<string, string>();
+    for (const name of options.repositories ?? []) {
+      if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+        throw new TypeError(`"${name}" is not a repository name: pass the name alone, without its owner`);
+      }
+      names.set(name.toLowerCase(), name);
+    }
+    const keys = [...names.keys()].sort();
+    if (options.repositories === undefined) return { key: '' };
+    if (!keys.length) throw new TypeError('repositories is empty: name at least one, or leave it out for the whole installation');
+    return { repositories: keys.map((k) => names.get(k)!), key: keys.join(',') };
+  }
+
+  async function mint(options: InstallationTokenOptions): Promise<InstallationToken> {
     const state = await store.load();
     const c = await creds(state);
     if (!c) throw new NotReadyError(`no GitHub App yet: open ${basePath} to create one`);
@@ -433,7 +452,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
       throw new NotReadyError(`the GitHub App is not installed on ${opts.owner}: open ${basePath} to install it`);
     }
     try {
-      return await createInstallationToken(ep, jwtFor(c), id);
+      return await createInstallationToken(ep, jwtFor(c), id, options);
     } catch (err) {
       // A remembered installation that GitHub no longer knows was removed:
       // forget it, so the next call looks again instead of failing forever.
@@ -444,18 +463,35 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     }
   }
 
-  async function installationToken(): Promise<InstallationToken> {
-    if (cached && cached.expiresAt - REFRESH_MARGIN_MS > now()) return cached;
-    if (!minting) {
-      minting = mint()
-        .then((t) => {
-          cached = t;
-          return t;
-        })
-        .finally(() => {
-          minting = null;
-        });
+  async function installationToken(options?: InstallationTokenOptions): Promise<InstallationToken> {
+    const { repositories, key } = scope(options);
+    let entry = tokens.get(key);
+    if (entry?.cached) {
+      if (entry.cached.expiresAt - REFRESH_MARGIN_MS > now()) return entry.cached;
+      entry.cached = undefined;
     }
+    if (entry?.minting) return entry.minting;
+    if (!entry) {
+      entry = {};
+      tokens.set(key, entry);
+    }
+    const current = entry;
+    // `tokens.get(key) === current` stops a mint that a clear overtook from refilling the cache.
+    const minting = mint({ repositories })
+      .then(
+        (t) => {
+          if (tokens.get(key) === current) current.cached = t;
+          return t;
+        },
+        (err: unknown) => {
+          if (tokens.get(key) === current && !current.cached) tokens.delete(key);
+          throw err;
+        },
+      )
+      .finally(() => {
+        if (current.minting === minting) current.minting = undefined;
+      });
+    current.minting = minting;
     return minting;
   }
 
@@ -688,7 +724,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
     if (saved.app?.appId !== app.appId) {
       return fail(`Another app, ${saved.app?.slug}, was set up at the same time. Delete ${app.slug} on GitHub.`, 409);
     }
-    cached = null;
+    tokens.clear();
     const res = redirect(installUrl(webUrl, app.slug));
     res.headers.append('Set-Cookie', setupCookie('', 0));
     return res;
@@ -711,7 +747,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
           );
         }
         await update((s) => ({ ...s, installationId: id }));
-        cached = null;
+        tokens.clear();
       } catch (err) {
         return html({ kind: 'error', message: err instanceof Error ? err.message : String(err) }, ctx, 502);
       }
@@ -1056,7 +1092,7 @@ export function createGitHubApp(opts: GitHubAppOptions): GitHubApp {
   }
 
   return {
-    token: async () => (await installationToken()).token,
+    token: async (options) => (await installationToken(options)).token,
     installationToken,
     status,
     handle,
