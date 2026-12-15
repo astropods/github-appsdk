@@ -32,7 +32,7 @@ async function call<T>(
   path: string,
   auth: string | null,
   what: string,
-  body?: unknown,
+  body?: Record<string, unknown>,
 ): Promise<T> {
   let res: Response;
   try {
